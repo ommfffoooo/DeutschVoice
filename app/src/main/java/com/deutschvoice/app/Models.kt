@@ -1,99 +1,167 @@
 package com.deutschvoice.app
 
-data class VocabItem(
-    val article: String,
-    val word: String,
-    val en: String
-)
+enum class CallMode(val label: String) {
+    GUIDED("A1 Guided"),
+    IMMERSION("Pure German")
+}
 
-data class DrillItem(
-    val ask: String,
-    val german: String,
-    val phonetic: String,
-    val breakdown: String
-)
+enum class SubtitleMode(val label: String) {
+    BOTH("CC: DE+EN"),
+    GERMAN_ONLY("CC: DE"),
+    HIDDEN("CC: Off")
+}
 
-data class Lesson(
+enum class CallPhase {
+    CONNECTING,
+    SPEAKING,
+    LISTENING,
+    THINKING,
+    MUTED
+}
+
+data class CallScenario(
     val id: String,
     val title: String,
-    val level: String,
-    val airlearnRule: String,
-    val vocab: List<VocabItem>,
-    val drills: List<DrillItem>,
-    val roleplay: String
+    val subtitle: String,
+    val tutorName: String,
+    val openingGerman: String,
+    val openingEnglish: String,
+    val openingPhonetic: String,
+    val openingHints: List<String>,
+    val contextPrompt: String
 )
 
-data class CoachReply(
+data class CallTurn(
+    val isUser: Boolean,
+    val german: String,
+    val english: String = "",
+    val phonetic: String = "",
+    val betterGerman: String = "",
+    val coachTip: String = ""
+)
+
+data class CallAiResponse(
     val heardTranscript: String,
-    val isCorrect: Boolean,
-    val coachEnglish: String,
-    val germanTarget: String,
-    val pronunciationHint: String,
-    val nextPrompt: String,
-    val weakWords: List<String>
+    val replyGerman: String,
+    val replyEnglish: String,
+    val replyPhonetic: String,
+    val betterGerman: String,
+    val coachTip: String,
+    val suggestedReplies: List<String>,
+    val newWords: List<String>
 )
 
-data class AppProgress(
-    val xp: Int = 0,
-    val streak: Int = 0,
-    val lastDate: String = "",
-    val weakWords: List<String> = emptyList(),
-    val roadmapIndex: Int = 0
+data class CallRecord(
+    val id: String,
+    val scenarioTitle: String,
+    val durationSec: Int,
+    val timestamp: Long,
+    val turns: List<CallTurn>
 )
 
-object StarterCurriculum {
-    val a1Roadmap = listOf(
-        "Essential Helper Verbs: want, must, should (wollen, müssen, sollen)",
-        "Asking Questions: who, what, where, how, why (wer, was, wo, wie, warum)",
-        "Negation: saying 'not' vs 'no/none' (nicht vs kein/keine/keinen)",
-        "To Be & To Have in Daily Life (sein & haben with ich/du/er/sie)",
-        "Numbers, Prices & Paying at a Shop (Wie viel kostet das?)",
-        "Telling Time, Days & Making Plans (Wann? Um 8 Uhr, am Montag)",
-        "Verb Always Second: Starting Sentences with Today/Tomorrow (Heute/Morgen)",
-        "Talking About Yourself, Job & Family (Ich bin, Ich arbeite, Ich habe)",
-        "Accusative Case Made Simple: When 'der' becomes 'den' and 'ein' becomes 'einen'",
-        "Daily Routine with Separable Verbs (aufstehen, einkaufen, anrufen)",
-        "Asking for Directions & Getting Around Town (Wo ist...? links, rechts, geradeaus)",
-        "Simple Past Conversations with 'war' and 'hatte' (I was / I had)"
-    )
-
-    val baseLessons = listOf(
-        Lesson(
-            id = "day1",
-            title = "Day 1: Saying 'I would like' (ich möchte)",
-            level = "A0-A1",
-            airlearnRule = "In German, you don't need separate words for 'would' and 'like'. One single word—'möchte' (MUKH-tuh)—means 'would like'. Combine it with 'ich' (I) to get 'ich möchte'. Masculine 'ein' changes to 'einen' after it (einen Kaffee).",
-            vocab = listOf(
-                VocabItem("", "ich möchte", "I would like (ikh MUKH-tuh)"),
-                VocabItem("", "bitte", "please (BIT-tuh)"),
-                VocabItem("der", "Kaffee", "coffee -> einen Kaffee (EYE-nen KAF-eh)"),
-                VocabItem("das", "Wasser", "water -> ein Wasser (eyn VAS-ser)")
+object CallScenarios {
+    val presets = listOf(
+        CallScenario(
+            id = "daily",
+            title = "Daily Check-In",
+            subtitle = "Casual call with Lukas about your day, food & plans",
+            tutorName = "Lukas",
+            openingGerman = "Hallo! Wie geht es dir heute?",
+            openingEnglish = "Hello! How are you today?",
+            openingPhonetic = "HAH-loh! vee gayt es deer HOY-tuh?",
+            openingHints = listOf(
+                "Mir geht es gut, danke. (meer gayt es goot, DAHN-kuh)",
+                "Ich bin ein bisschen müde. (ikh bin eyn BIS-khen MOO-duh)"
             ),
-            drills = listOf(
-                DrillItem("Step 1 (Just 2 words): Repeat 'I would like' in German.", "Ich möchte", "ikh MUKH-tuh", "ich = I | möchte = would like"),
-                DrillItem("Step 2 (Add the drink): Say 'a coffee, please'.", "Einen Kaffee, bitte", "EYE-nen KAF-eh, BIT-tuh", "einen = a (for 'der' words) | Kaffee = coffee | bitte = please"),
-                DrillItem("Step 3 (Put it together): Say 'I would like a coffee, please.'", "Ich möchte einen Kaffee, bitte", "ikh MUKH-tuh EYE-nen KAF-eh, BIT-tuh", "Ich möchte + einen Kaffee + bitte"),
-                DrillItem("Step 4 (Swap the drink): Say 'I would like a water, please.'", "Ich möchte ein Wasser, bitte", "ikh MUKH-tuh eyn VAS-ser, BIT-tuh", "Wasser is 'das', so it stays 'ein Wasser'")
-            ),
-            roleplay = "English-guided café practice: The tutor tells you in English what the waiter asks and gives you the German words if you get stuck."
+            contextPrompt = "Friendly daily catch-up call between friends. Talk simply about how the day is going, work/study, food, or evening plans."
         ),
-        Lesson(
-            id = "day2",
-            title = "Day 2: Saying 'I can / Could you' (kann / können)",
-            level = "A0-A1",
-            airlearnRule = "To say 'I can', use 'ich kann' (ikh kahn). To say 'could you' politely, use 'können Sie' (KUH-nen zee). The second action verb goes to the very end of the sentence.",
-            vocab = listOf(
-                VocabItem("", "ich kann", "I can (ikh kahn)"),
-                VocabItem("", "können Sie", "can/could you - polite (KUH-nen zee)"),
-                VocabItem("", "helfen", "to help (HEL-fen)"),
-                VocabItem("", "langsam", "slowly (LAHNG-zahm)")
+        CallScenario(
+            id = "cafe",
+            title = "Berlin Café Order",
+            subtitle = "Order drinks, snacks & pay politely with Anna",
+            tutorName = "Anna",
+            openingGerman = "Hallo! Was möchten Sie heute trinken?",
+            openingEnglish = "Hello! What would you like to drink today?",
+            openingPhonetic = "HAH-loh! vas MUKH-ten zee HOY-tuh TRIN-ken?",
+            openingHints = listOf(
+                "Ich möchte einen Kaffee, bitte. (ikh MUKH-tuh EYE-nen KAF-eh, BIT-tuh)",
+                "Ein Wasser, bitte. (eyn VAS-ser, BIT-tuh)"
             ),
-            drills = listOf(
-                DrillItem("Step 1 (Just 2 words): Repeat 'I can' in German.", "Ich kann", "ikh kahn", "ich = I | kann = can"),
-                DrillItem("Step 2 (Polite ask): Repeat 'Could you help?'", "Können Sie helfen?", "KUH-nen zee HEL-fen", "Können = can/could | Sie = you (polite) | helfen = help"),
-                DrillItem("Step 3 (Survival phrase): Say 'Slowly, please.'", "Langsam, bitte", "LAHNG-zahm, BIT-tuh", "langsam = slowly | bitte = please")
+            contextPrompt = "You are a friendly café barista in Berlin taking the caller's order, asking if they want anything to eat, and handling payment."
+        ),
+        CallScenario(
+            id = "intro",
+            title = "Meet Someone New",
+            subtitle = "Introduce yourself, your job & hobbies with Mia",
+            tutorName = "Mia",
+            openingGerman = "Hi! Ich bin Mia. Wie heißt du?",
+            openingEnglish = "Hi! I'm Mia. What is your name?",
+            openingPhonetic = "hy! ikh bin MEE-ah. vee hyst doo?",
+            openingHints = listOf(
+                "Hallo Mia, ich heiße ... (HAH-loh MEE-ah, ikh HY-suh ...)",
+                "Ich komme aus Indien. (ikh KOM-muh ows IN-dee-en)"
             ),
-            roleplay = "English-guided practice: You are asking a stranger in Germany for help and asking them to speak slowly."
+            contextPrompt = "Warm first conversation meeting a new friend. Ask simple A1 questions about name, city, work, and hobbies."
+        ),
+        CallScenario(
+            id = "directions",
+            title = "Asking Directions",
+            subtitle = "Find the train station or hotel with Jonas",
+            tutorName = "Jonas",
+            openingGerman = "Hallo! Kann ich Ihnen helfen?",
+            openingEnglish = "Hello! Can I help you?",
+            openingPhonetic = "HAH-loh! kahn ikh EE-nen HEL-fen?",
+            openingHints = listOf(
+                "Wo ist der Bahnhof, bitte? (voh ist dair BAHN-hohf, BIT-tuh?)",
+                "Können Sie langsam sprechen? (KUH-nen zee LAHNG-zahm SHPRE-khen?)"
+            ),
+            contextPrompt = "You are a helpful local on the street in Munich giving simple directions (links, rechts, geradeaus) to the caller."
+        ),
+        CallScenario(
+            id = "shopping",
+            title = "Shop & Prices",
+            subtitle = "Ask prices, sizes & pay by card with Clara",
+            tutorName = "Clara",
+            openingGerman = "Guten Tag! Suchen Sie etwas Bestimmtes?",
+            openingEnglish = "Good day! Are you looking for something specific?",
+            openingPhonetic = "GOO-ten tahk! ZOO-khen zee ET-vas beh-SHTIM-tes?",
+            openingHints = listOf(
+                "Wie viel kostet das? (vee feel KOS-tet dahs?)",
+                "Kann ich mit Karte zahlen? (kahn ikh mit KAR-tuh TSAH-len?)"
+            ),
+            contextPrompt = "You are a polite shop clerk helping an A1 customer ask about items, prices, and paying."
+        ),
+        CallScenario(
+            id = "work",
+            title = "Quick Work Chat",
+            subtitle = "Talk about work, tech & daily routine with Max",
+            tutorName = "Max",
+            openingGerman = "Hey! Wie läuft die Arbeit heute?",
+            openingEnglish = "Hey! How is work going today?",
+            openingPhonetic = "hey! vee loyft dee AR-byt HOY-tuh?",
+            openingHints = listOf(
+                "Es ist gut, aber viel Arbeit. (es ist goot, AH-ber feel AR-byt)",
+                "Ich arbeite am Computer. (ikh AR-by-tuh ahm kom-PYOO-ter)"
+            ),
+            contextPrompt = "Casual friendly call with a coworker chatting simply about work, commute, coffee breaks, and weekend plans."
         )
     )
+
+    fun custom(topic: String): CallScenario {
+        val clean = topic.trim()
+        return CallScenario(
+            id = "custom_${System.currentTimeMillis()}",
+            title = clean,
+            subtitle = "Custom live voice call",
+            tutorName = "Lukas",
+            openingGerman = "Hallo! Lass uns über $clean sprechen. Bereit?",
+            openingEnglish = "Hello! Let's talk about $clean. Ready?",
+            openingPhonetic = "HAH-loh! lahs oons OO-ber $clean SHPRE-khen. beh-RYT?",
+            openingHints = listOf(
+                "Ja, ich bin bereit! (yah, ikh bin beh-RYT!)",
+                "Bitte sprich langsam. (BIT-tuh shprikh LAHNG-zahm)"
+            ),
+            contextPrompt = "Live voice call centered on this topic requested by the user: $clean. Keep vocabulary at A1 beginner level."
+        )
+    }
 }
