@@ -15,45 +15,42 @@ class GeminiCoach {
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun evaluateTurn(
+    suspend fun respondInCall(
         apiKey: String,
-        lesson: Lesson,
-        mode: String,
-        activePrompt: String,
-        activeDrill: DrillItem?,
+        scenario: CallScenario,
+        callMode: CallMode,
         history: List<Pair<String, String>>,
         textInput: String? = null,
         audioWavBase64: String? = null
-    ): CoachReply = withContext(Dispatchers.IO) {
-        val drillContext = if (mode == "drill" && activeDrill != null) {
-            "Target phrase: \"${activeDrill.german}\" (${activeDrill.breakdown})"
+    ): CallAiResponse = withContext(Dispatchers.IO) {
+        val coachingStyle = if (callMode == CallMode.GUIDED) {
+            "MODE: A1 GUIDED CALL. If the user made a grammar/word mistake OR asked a question in English, put a short, warm 1-sentence Airlearn-style English tip in `coach_tip` and the corrected natural German in `better_german`. If their German was natural/correct, leave `coach_tip` and `better_german` as empty strings \"\" so the call flows smoothly."
         } else {
-            "Roleplay goal: ${lesson.roleplay}"
+            "MODE: PURE GERMAN IMMERSION. Keep `coach_tip` concise for post-call review only if there was a clear mistake (it won't be read aloud), and keep `reply_german` strictly natural A1 German."
         }
 
         val systemText = listOf(
-            "You are an English-first beginner German voice coach (Airlearn + Duolingo style) for a student with very limited vocabulary (A0/early A1).",
-            "CRITICAL RULES:",
-            "1. ALWAYS explain, praise, and guide in plain, friendly ENGLISH inside `coach_english` (max 2 short sentences). NEVER talk to the user in full German conversation.",
-            "2. Put ONLY the exact short German word or phrase (1 to 6 words max) the user should hear and repeat inside `german_target`.",
-            "3. Put a simple English sound-out pronunciation guide inside `pronunciation_hint` (example: 'ikh MUKH-tuh').",
-            "4. If the user speaks English asking how to say a word (like 'could', 'would', 'like') or says they don't know, translate it clearly word-by-word in `coach_english` and put only that short phrase in `german_target` for them to repeat.",
-            "5. Never introduce grammar or vocabulary outside the current target unless the user explicitly asks for a word.",
-            "Current Lesson: ${lesson.title}",
-            "Grammar Rule: ${lesson.airlearnRule}",
-            "Active Prompt: $activePrompt",
-            drillContext
+            "You are ${scenario.tutorName}, a warm native German speaking partner on a live phone call with an A1 beginner.",
+            "Scenario: ${scenario.contextPrompt}",
+            coachingStyle,
+            "LIVE CALL RULES:",
+            "1. Speak naturally like a real phone call—NOT like a quiz or textbook. Keep `reply_german` SHORT (1 to 2 simple A1 sentences max) and usually end with an easy follow-up question so the conversation stays alive.",
+            "2. Put an accurate plain-English translation of `reply_german` in `reply_english`.",
+            "3. Put a simple English sound-out guide for `reply_german` in `reply_phonetic` (example: 'yah, zair GERN').",
+            "4. In `heard_transcript`, write exactly what the caller said (German or English). If audio was silent/unclear, write \"(unclear)\" and gently ask them to repeat.",
+            "5. ALWAYS provide EXACTLY 2 short, easy A1 German replies the caller could say next in `suggested_replies`, each with simple phonetics in parentheses, e.g. \"Ich möchte Tee. (ikh MUKH-tuh tay)\".",
+            "6. In `new_words`, list 0 to 2 useful German words/phrases from this turn in the format \"der Kaffee — coffee\"."
         ).joinToString("\n")
 
         val contents = JSONArray()
-        history.takeLast(8).forEach { (role, msg) ->
+        history.takeLast(10).forEach { (role, msg) ->
             contents.put(
                 JSONObject().apply {
                     put("role", role)
@@ -63,11 +60,11 @@ class GeminiCoach {
         }
 
         val userParts = JSONArray()
-        if (audioWavBase64 != null) {
+        if (!audioWavBase64.isNullOrBlank()) {
             userParts.put(
                 JSONObject().put(
                     "text",
-                    "Listen to the user's audio (they may speak German or ask a question in English) and respond following all beginner coach rules."
+                    "Listen to the caller's live audio turn (they may speak German or ask in English) and reply naturally in character."
                 )
             )
             userParts.put(
@@ -93,24 +90,42 @@ class GeminiCoach {
             put("type", "OBJECT")
             put("properties", JSONObject().apply {
                 put("heard_transcript", JSONObject().put("type", "STRING"))
-                put("is_correct", JSONObject().put("type", "BOOLEAN"))
-                put("coach_english", JSONObject().put("type", "STRING"))
-                put("german_target", JSONObject().put("type", "STRING"))
-                put("pronunciation_hint", JSONObject().put("type", "STRING"))
-                put("next_prompt", JSONObject().put("type", "STRING"))
-                put("weak_words", JSONObject().apply {
+                put("reply_german", JSONObject().put("type", "STRING"))
+                put("reply_english", JSONObject().put("type", "STRING"))
+                put("reply_phonetic", JSONObject().put("type", "STRING"))
+                put("better_german", JSONObject().put("type", "STRING"))
+                put("coach_tip", JSONObject().put("type", "STRING"))
+                put("suggested_replies", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().put("type", "STRING"))
+                })
+                put("new_words", JSONObject().apply {
                     put("type", "ARRAY")
                     put("items", JSONObject().put("type", "STRING"))
                 })
             })
-            put("required", JSONArray(listOf(
-                "heard_transcript", "is_correct", "coach_english",
-                "german_target", "pronunciation_hint", "next_prompt", "weak_words"
-            )))
+            put(
+                "required",
+                JSONArray(
+                    listOf(
+                        "heard_transcript",
+                        "reply_german",
+                        "reply_english",
+                        "reply_phonetic",
+                        "better_german",
+                        "coach_tip",
+                        "suggested_replies",
+                        "new_words"
+                    )
+                )
+            )
         }
 
         val payload = JSONObject().apply {
-            put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText))))
+            put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText)))
+            )
             put("contents", contents)
             put("generationConfig", JSONObject().apply {
                 put("responseMimeType", "application/json")
@@ -118,100 +133,6 @@ class GeminiCoach {
             })
         }
 
-        val text = postToGemini(apiKey, payload)
-        val obj = JSONObject(text)
-        val weakArr = obj.optJSONArray("weak_words") ?: JSONArray()
-        val weakList = buildList {
-            for (i in 0 until weakArr.length()) {
-                val w = weakArr.optString(i).trim()
-                if (w.isNotEmpty()) add(w)
-            }
-        }
-        CoachReply(
-            heardTranscript = obj.optString("heard_transcript", ""),
-            isCorrect = obj.optBoolean("is_correct", false),
-            coachEnglish = obj.optString("coach_english", ""),
-            germanTarget = obj.optString("german_target", ""),
-            pronunciationHint = obj.optString("pronunciation_hint", ""),
-            nextPrompt = obj.optString("next_prompt", ""),
-            weakWords = weakList
-        )
-    }
-
-    suspend fun generateLesson(
-        apiKey: String,
-        dayNumber: Int,
-        level: String,
-        topic: String,
-        weakWords: List<String>
-    ): Lesson = withContext(Dispatchers.IO) {
-        val promptText = listOfNotNull(
-            "Create Day $dayNumber German voice lesson for a learner at level: $level.",
-            "Topic: $topic",
-            if (weakWords.isNotEmpty()) "Naturally include 1-2 of these weak words if relevant: ${weakWords.take(5).joinToString(", ")}" else null,
-            "RULES:",
-            "- The learner has limited vocabulary and needs English-first clarity (Airlearn style).",
-            "- `title` should start with `AI Day $dayNumber: ` followed by a short clear title.",
-            "- `airlearn_rule`: 2-3 clear sentences in plain English explaining the grammar pattern and exact English-to-German mapping.",
-            "- `vocab`: 4 to 6 high-frequency words/phrases. Put `der`, `die`, or `das` in `article` ONLY for nouns (use empty string \"\" for verbs/phrases). In `en`, include English meaning + simple sound-out pronunciation like `(ikh kahn)`.",
-            "- `drills`: EXACTLY 4 progressive baby-step speaking drills: Step 1 (1-2 words), Step 2 (2-3 words), Step 3 (short full sentence), Step 4 (slight variation). Include `ask` (in English), `german` (short target), `phonetic` (easy English sound-out), and `breakdown` (word-by-word English mapping).",
-            "- `roleplay`: 1-sentence English-guided mini scenario using ONLY this lesson's vocabulary."
-        ).joinToString("\n")
-
-        val schema = JSONObject().apply {
-            put("type", "OBJECT")
-            put("properties", JSONObject().apply {
-                put("title", JSONObject().put("type", "STRING"))
-                put("level", JSONObject().put("type", "STRING"))
-                put("airlearn_rule", JSONObject().put("type", "STRING"))
-                put("vocab", JSONObject().apply {
-                    put("type", "ARRAY")
-                    put("items", JSONObject().apply {
-                        put("type", "OBJECT")
-                        put("properties", JSONObject().apply {
-                            put("article", JSONObject().put("type", "STRING"))
-                            put("word", JSONObject().put("type", "STRING"))
-                            put("en", JSONObject().put("type", "STRING"))
-                        })
-                        put("required", JSONArray(listOf("article", "word", "en")))
-                    })
-                })
-                put("drills", JSONObject().apply {
-                    put("type", "ARRAY")
-                    put("items", JSONObject().apply {
-                        put("type", "OBJECT")
-                        put("properties", JSONObject().apply {
-                            put("ask", JSONObject().put("type", "STRING"))
-                            put("german", JSONObject().put("type", "STRING"))
-                            put("phonetic", JSONObject().put("type", "STRING"))
-                            put("breakdown", JSONObject().put("type", "STRING"))
-                        })
-                        put("required", JSONArray(listOf("ask", "german", "phonetic", "breakdown")))
-                    })
-                })
-                put("roleplay", JSONObject().put("type", "STRING"))
-            })
-            put("required", JSONArray(listOf("title", "level", "airlearn_rule", "vocab", "drills", "roleplay")))
-        }
-
-        val payload = JSONObject().apply {
-            put("contents", JSONArray().put(
-                JSONObject().apply {
-                    put("role", "user")
-                    put("parts", JSONArray().put(JSONObject().put("text", promptText)))
-                }
-            ))
-            put("generationConfig", JSONObject().apply {
-                put("responseMimeType", "application/json")
-                put("responseSchema", schema)
-            })
-        }
-
-        val text = postToGemini(apiKey, payload)
-        AppStorage.lessonFromJson(JSONObject(text), "ai_${System.currentTimeMillis()}")
-    }
-
-    private fun postToGemini(apiKey: String, payload: JSONObject): String {
         val req = Request.Builder()
             .url(endpoint)
             .addHeader("x-goog-api-key", apiKey)
@@ -228,14 +149,39 @@ class GeminiCoach {
                 }
                 throw Exception(msg?.ifBlank { null } ?: "HTTP ${res.code}")
             }
-            val root = JSONObject(body)
-            return root
+            val rawText = JSONObject(body)
                 .getJSONArray("candidates")
                 .getJSONObject(0)
                 .getJSONObject("content")
                 .getJSONArray("parts")
                 .getJSONObject(0)
                 .getString("text")
+
+            val obj = JSONObject(rawText)
+            val hintsArr = obj.optJSONArray("suggested_replies") ?: JSONArray()
+            val hints = buildList {
+                for (i in 0 until hintsArr.length()) {
+                    val h = hintsArr.optString(i).trim()
+                    if (h.isNotEmpty()) add(h)
+                }
+            }
+            val wordsArr = obj.optJSONArray("new_words") ?: JSONArray()
+            val words = buildList {
+                for (i in 0 until wordsArr.length()) {
+                    val w = wordsArr.optString(i).trim()
+                    if (w.isNotEmpty()) add(w)
+                }
+            }
+            CallAiResponse(
+                heardTranscript = obj.optString("heard_transcript", ""),
+                replyGerman = obj.optString("reply_german", ""),
+                replyEnglish = obj.optString("reply_english", ""),
+                replyPhonetic = obj.optString("reply_phonetic", ""),
+                betterGerman = obj.optString("better_german", ""),
+                coachTip = obj.optString("coach_tip", ""),
+                suggestedReplies = hints,
+                newWords = words
+            )
         }
     }
 }
