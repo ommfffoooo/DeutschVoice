@@ -5,6 +5,8 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
@@ -13,17 +15,23 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.sqrt
 
-class WavRecorder {
+class HandsFreeCallRecorder {
     private val sampleRate = 16000
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val recording = AtomicBoolean(false)
+    private val suppressAutoCallback = AtomicBoolean(false)
     private var audioRecord: AudioRecord? = null
     private var worker: Thread? = null
     private var pcmBuffer = ByteArrayOutputStream()
 
     @SuppressLint("MissingPermission")
-    fun start(): Boolean {
-        if (recording.get()) return true
+    fun startListening(
+        onLevel: (Float) -> Unit,
+        onAutoCaptured: (String) -> Unit
+    ): Boolean {
+        cancel()
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -31,13 +39,24 @@ class WavRecorder {
         )
         if (minBuf <= 0) return false
 
-        val rec = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
+        val bufBytes = maxOf(minBuf * 2, 6400)
+        var rec = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(minBuf * 2, 4096)
+            bufBytes
         )
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            rec = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufBytes
+            )
+        }
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
             rec.release()
             return false
@@ -45,40 +64,110 @@ class WavRecorder {
 
         pcmBuffer = ByteArrayOutputStream()
         audioRecord = rec
+        suppressAutoCallback.set(false)
         recording.set(true)
         rec.startRecording()
 
         worker = Thread {
-            val chunk = ByteArray(2048)
+            val shortChunk = ShortArray(1600) // 100ms at 16kHz
+            val byteChunk = ByteArray(shortChunk.size * 2)
+            var speechDetected = false
+            var speechMs = 0L
+            var silenceAfterSpeechMs = 0L
+            var totalMs = 0L
+            val speechThreshold = 750.0
+
             while (recording.get()) {
-                val read = rec.read(chunk, 0, chunk.size)
-                if (read > 0) pcmBuffer.write(chunk, 0, read)
+                val read = rec.read(shortChunk, 0, shortChunk.size)
+                if (read <= 0) continue
+
+                var sumSq = 0.0
+                for (i in 0 until read) {
+                    val s = shortChunk[i].toInt()
+                    sumSq += s * s
+                    byteChunk[i * 2] = (s and 0xFF).toByte()
+                    byteChunk[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+                }
+                synchronized(pcmBuffer) {
+                    pcmBuffer.write(byteChunk, 0, read * 2)
+                }
+
+                val rms = sqrt(sumSq / read.toDouble())
+                val normLevel = ((rms / 5500.0).toFloat()).coerceIn(0f, 1f)
+                mainHandler.post { onLevel(normLevel) }
+
+                val chunkMs = (read * 1000L) / sampleRate
+                totalMs += chunkMs
+
+                if (rms > speechThreshold) {
+                    speechDetected = true
+                    speechMs += chunkMs
+                    silenceAfterSpeechMs = 0L
+                } else if (speechDetected) {
+                    silenceAfterSpeechMs += chunkMs
+                }
+
+                // Auto-send after natural 1.6s pause following speech, or 25s safety cap
+                if ((speechDetected && speechMs >= 350L && silenceAfterSpeechMs >= 1600L) || totalMs >= 25000L) {
+                    recording.set(false)
+                    break
+                }
+            }
+
+            try {
+                rec.stop()
+            } catch (_: Exception) {
+            }
+            rec.release()
+            audioRecord = null
+            mainHandler.post { onLevel(0f) }
+
+            if (!suppressAutoCallback.get() && speechDetected) {
+                val b64 = encodeCurrentBuffer()
+                mainHandler.post { onAutoCaptured(b64) }
             }
         }.apply { start() }
 
         return true
     }
 
-    fun stopAndEncodeBase64(): String {
+    fun stopNowAndEncode(): String {
+        suppressAutoCallback.set(true)
         recording.set(false)
-        try {
-            worker?.join(1500)
-        } catch (_: InterruptedException) {
-        }
         try {
             audioRecord?.stop()
         } catch (_: Exception) {
         }
-        audioRecord?.release()
-        audioRecord = null
+        try {
+            worker?.join(1000)
+        } catch (_: InterruptedException) {
+        }
         worker = null
-
-        val pcm = pcmBuffer.toByteArray()
-        val wav = buildWav(pcm)
-        return Base64.encodeToString(wav, Base64.NO_WRAP)
+        return encodeCurrentBuffer()
     }
 
-    private fun buildWav(pcm: ByteArray): ByteArray {
+    fun cancel() {
+        suppressAutoCallback.set(true)
+        recording.set(false)
+        try {
+            audioRecord?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            worker?.join(600)
+        } catch (_: InterruptedException) {
+        }
+        try {
+            audioRecord?.release()
+        } catch (_: Exception) {
+        }
+        audioRecord = null
+        worker = null
+    }
+
+    private fun encodeCurrentBuffer(): String {
+        val pcm = synchronized(pcmBuffer) { pcmBuffer.toByteArray() }
+        if (pcm.isEmpty()) return ""
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray(Charsets.US_ASCII))
             putInt(36 + pcm.size)
@@ -94,68 +183,119 @@ class WavRecorder {
             put("data".toByteArray(Charsets.US_ASCII))
             putInt(pcm.size)
         }.array()
-        return header + pcm
+        return Base64.encodeToString(header + pcm, Base64.NO_WRAP)
     }
 }
 
-class VoiceSpeaker(context: Context) {
+class CallVoiceSpeaker(context: Context) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var ready = false
-    private var pendingGerman: String? = null
     private var tts: TextToSpeech? = null
+    private var pendingGerman: String? = null
+    private var pendingGermanRate: Float = 0.82f
+    private var currentOnDone: (() -> Unit)? = null
+    private var queuedStartAction: (() -> Unit)? = null
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             ready = (status == TextToSpeech.SUCCESS)
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
+
                 override fun onDone(utteranceId: String?) {
-                    if (utteranceId == "coach_en") {
-                        val nextDe = pendingGerman
-                        pendingGerman = null
-                        if (!nextDe.isNullOrBlank()) {
-                            speakGerman(nextDe, 0.78f)
-                        }
-                    }
+                    handleUtteranceFinished(utteranceId)
                 }
+
                 @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {}
-                override fun onError(utteranceId: String?, errorCode: Int) {}
+                override fun onError(utteranceId: String?) {
+                    handleUtteranceFinished(utteranceId)
+                }
+
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    handleUtteranceFinished(utteranceId)
+                }
             })
+            val action = queuedStartAction
+            queuedStartAction = null
+            if (ready && action != null) {
+                mainHandler.post { action() }
+            }
         }
     }
 
-    fun speakCoachAndGerman(coachEnglish: String, germanTarget: String) {
-        if (!ready) return
-        val engine = tts ?: return
-        engine.stop()
-        if (coachEnglish.isNotBlank()) {
-            pendingGerman = germanTarget.takeIf { it.isNotBlank() }
+    private fun handleUtteranceFinished(utteranceId: String?) {
+        if (utteranceId == "call_en") {
+            val nextDe = pendingGerman
+            val nextRate = pendingGermanRate
+            pendingGerman = null
+            if (!nextDe.isNullOrBlank()) {
+                mainHandler.post { speakGermanInternal(nextDe, nextRate) }
+                return
+            }
+        }
+        val cb = currentOnDone
+        currentOnDone = null
+        if (cb != null) {
+            mainHandler.post { cb() }
+        }
+    }
+
+    fun speakTurn(
+        englishCoach: String,
+        germanReply: String,
+        germanRate: Float = 0.82f,
+        onFinished: () -> Unit
+    ) {
+        if (!ready) {
+            queuedStartAction = { speakTurn(englishCoach, germanReply, germanRate, onFinished) }
+            return
+        }
+        val engine = tts ?: run {
+            mainHandler.post { onFinished() }
+            return
+        }
+        stop()
+        currentOnDone = onFinished
+        if (englishCoach.isNotBlank()) {
+            pendingGerman = germanReply.takeIf { it.isNotBlank() }
+            pendingGermanRate = germanRate
             engine.language = Locale.US
-            engine.setSpeechRate(1.0f)
-            engine.speak(coachEnglish, TextToSpeech.QUEUE_FLUSH, null, "coach_en")
-        } else if (germanTarget.isNotBlank()) {
-            speakGerman(germanTarget, 0.78f)
+            engine.setSpeechRate(1.02f)
+            engine.speak(englishCoach, TextToSpeech.QUEUE_FLUSH, null, "call_en")
+        } else if (germanReply.isNotBlank()) {
+            speakGermanInternal(germanReply, germanRate)
+        } else {
+            currentOnDone = null
+            mainHandler.post { onFinished() }
         }
     }
 
-    fun speakGerman(text: String, rate: Float = 0.85f) {
-        if (!ready || text.isBlank()) return
+    fun speakGerman(text: String, rate: Float = 0.8f, onFinished: (() -> Unit)? = null) {
+        if (!ready || text.isBlank()) {
+            onFinished?.let { mainHandler.post { it() } }
+            return
+        }
+        stop()
+        currentOnDone = onFinished
+        speakGermanInternal(text, rate)
+    }
+
+    private fun speakGermanInternal(text: String, rate: Float) {
         val engine = tts ?: return
-        pendingGerman = null
-        engine.stop()
         engine.language = Locale.GERMANY
         engine.setSpeechRate(rate)
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "target_de")
+        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "call_de")
     }
 
     fun stop() {
         pendingGerman = null
+        currentOnDone = null
+        queuedStartAction = null
         tts?.stop()
     }
 
     fun shutdown() {
-        pendingGerman = null
-        tts?.stop()
+        stop()
         tts?.shutdown()
         tts = null
     }
