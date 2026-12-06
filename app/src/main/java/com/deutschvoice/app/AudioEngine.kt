@@ -69,13 +69,13 @@ class HandsFreeCallRecorder {
         rec.startRecording()
 
         worker = Thread {
-            val shortChunk = ShortArray(1600) // 100ms at 16kHz
+            val shortChunk = ShortArray(1600) // 100ms
             val byteChunk = ByteArray(shortChunk.size * 2)
             var speechDetected = false
             var speechMs = 0L
             var silenceAfterSpeechMs = 0L
             var totalMs = 0L
-            val speechThreshold = 750.0
+            val speechThreshold = 700.0
 
             while (recording.get()) {
                 val read = rec.read(shortChunk, 0, shortChunk.size)
@@ -107,8 +107,8 @@ class HandsFreeCallRecorder {
                     silenceAfterSpeechMs += chunkMs
                 }
 
-                // Auto-send after natural 1.6s pause following speech, or 25s safety cap
-                if ((speechDetected && speechMs >= 350L && silenceAfterSpeechMs >= 1600L) || totalMs >= 25000L) {
+                // 2.2s pause gives beginners breathing room to think between words
+                if ((speechDetected && speechMs >= 300L && silenceAfterSpeechMs >= 2200L) || totalMs >= 28000L) {
                     recording.set(false)
                     break
                 }
@@ -192,7 +192,7 @@ class CallVoiceSpeaker(context: Context) {
     private var ready = false
     private var tts: TextToSpeech? = null
     private var pendingGerman: String? = null
-    private var pendingGermanRate: Float = 0.82f
+    private var pendingGermanRate: Float = 0.78f
     private var currentOnDone: (() -> Unit)? = null
     private var queuedStartAction: (() -> Unit)? = null
 
@@ -201,18 +201,15 @@ class CallVoiceSpeaker(context: Context) {
             ready = (status == TextToSpeech.SUCCESS)
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
-
                 override fun onDone(utteranceId: String?) {
-                    handleUtteranceFinished(utteranceId)
+                    handleUtteranceDone(utteranceId)
                 }
-
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    handleUtteranceFinished(utteranceId)
+                    handleUtteranceDone(utteranceId)
                 }
-
                 override fun onError(utteranceId: String?, errorCode: Int) {
-                    handleUtteranceFinished(utteranceId)
+                    handleUtteranceDone(utteranceId)
                 }
             })
             val action = queuedStartAction
@@ -223,13 +220,13 @@ class CallVoiceSpeaker(context: Context) {
         }
     }
 
-    private fun handleUtteranceFinished(utteranceId: String?) {
+    private fun handleUtteranceDone(utteranceId: String?) {
         if (utteranceId == "call_en") {
             val nextDe = pendingGerman
             val nextRate = pendingGermanRate
             pendingGerman = null
             if (!nextDe.isNullOrBlank()) {
-                mainHandler.post { speakGermanInternal(nextDe, nextRate) }
+                mainHandler.postDelayed({ speakGermanInternal(nextDe, nextRate) }, 220L)
                 return
             }
         }
@@ -240,14 +237,15 @@ class CallVoiceSpeaker(context: Context) {
         }
     }
 
-    fun speakTurn(
+    // Speaks English coaching in crisp US English, pauses briefly, then speaks German in native German voice
+    fun speakCoachAndGerman(
         englishCoach: String,
-        germanReply: String,
-        germanRate: Float = 0.82f,
+        germanPhrase: String,
+        germanRate: Float,
         onFinished: () -> Unit
     ) {
         if (!ready) {
-            queuedStartAction = { speakTurn(englishCoach, germanReply, germanRate, onFinished) }
+            queuedStartAction = { speakCoachAndGerman(englishCoach, germanPhrase, germanRate, onFinished) }
             return
         }
         val engine = tts ?: run {
@@ -257,20 +255,20 @@ class CallVoiceSpeaker(context: Context) {
         stop()
         currentOnDone = onFinished
         if (englishCoach.isNotBlank()) {
-            pendingGerman = germanReply.takeIf { it.isNotBlank() }
+            pendingGerman = germanPhrase.takeIf { it.isNotBlank() }
             pendingGermanRate = germanRate
             engine.language = Locale.US
-            engine.setSpeechRate(1.02f)
+            engine.setSpeechRate(1.0f)
             engine.speak(englishCoach, TextToSpeech.QUEUE_FLUSH, null, "call_en")
-        } else if (germanReply.isNotBlank()) {
-            speakGermanInternal(germanReply, germanRate)
+        } else if (germanPhrase.isNotBlank()) {
+            speakGermanInternal(germanPhrase, germanRate)
         } else {
             currentOnDone = null
             mainHandler.post { onFinished() }
         }
     }
 
-    fun speakGerman(text: String, rate: Float = 0.8f, onFinished: (() -> Unit)? = null) {
+    fun speakGerman(text: String, rate: Float = 0.72f, onFinished: (() -> Unit)? = null) {
         if (!ready || text.isBlank()) {
             onFinished?.let { mainHandler.post { it() } }
             return
@@ -288,6 +286,7 @@ class CallVoiceSpeaker(context: Context) {
     }
 
     fun stop() {
+        mainHandler.removeCallbacksAndMessages(null)
         pendingGerman = null
         currentOnDone = null
         queuedStartAction = null
