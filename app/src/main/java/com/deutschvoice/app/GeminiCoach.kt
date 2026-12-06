@@ -24,33 +24,68 @@ class GeminiCoach {
 
     suspend fun respondInCall(
         apiKey: String,
-        scenario: CallScenario,
-        callMode: CallMode,
+        lesson: CallLesson,
+        currentStep: Int,
+        learnedPhrases: List<String>,
         history: List<Pair<String, String>>,
         textInput: String? = null,
         audioWavBase64: String? = null
-    ): CallAiResponse = withContext(Dispatchers.IO) {
-        val coachingStyle = if (callMode == CallMode.GUIDED) {
-            "MODE: A1 GUIDED CALL. If the user made a grammar/word mistake OR asked a question in English, put a short, warm 1-sentence Airlearn-style English tip in `coach_tip` and the corrected natural German in `better_german`. If their German was natural/correct, leave `coach_tip` and `better_german` as empty strings \"\" so the call flows smoothly."
+    ): CoachTurnResponse = withContext(Dispatchers.IO) {
+        val stageInstructions = when (lesson.stage) {
+            CefrStage.A0 -> listOf(
+                "STAGE A0 (ABSOLUTE ZERO): Assume the learner knows ZERO German right now.",
+                "- Speak 85% in very clear, simple B1 English inside `english_coach` (max 2-3 short sentences, NO heavy grammar terms like 'accusative declension').",
+                "- Teach ONE tiny chunk at a time (2 to 5 German words max in `german_to_say`). NEVER throw an untaught German sentence at them.",
+                "- Give the exact German phrase first, explain what each word means simply, and ask them to repeat it or combine it with one word they just learned.",
+                "- In the last 2 steps of the call, run a tiny 2-turn conversation using ONLY words taught during this call."
+            ).joinToString("\n")
+
+            CefrStage.A1 -> listOf(
+                "STAGE A1 (SURVIVAL): The learner is building their first sentences.",
+                "- Use clear, friendly B1 English in `english_coach` (1-2 short sentences) to praise, fix mistakes simply, and set up the next prompt.",
+                "- Put a short, practical German sentence (3 to 8 words) in `german_to_say`.",
+                "- If the learner asks in English ('how do I say...?') or says they are stuck, immediately give the exact German phrase word-by-word and ask them to repeat it."
+            ).joinToString("\n")
+
+            CefrStage.A2 -> listOf(
+                "STAGE A2 (EVERYDAY CALL): Mostly German conversation with light English coaching.",
+                "- Keep `german_to_say` as natural A2 German (1-2 short sentences + a follow-up question).",
+                "- Only write a short 1-sentence B1 English tip in `english_coach` when the learner makes an important mistake (like verb order after 'weil' or past tense) OR asks for help. If they did well, keep `english_coach` empty \"\" or 3 words like \"Nice job!\" so the call flows in German."
+            ).joinToString("\n")
+
+            CefrStage.B1 -> listOf(
+                "STAGE B1 (FLUENCY CALL): Real German phone conversation.",
+                "- Speak naturally in B1 German inside `german_to_say` (1-2 sentences + an engaging follow-up question).",
+                "- Keep `english_coach` empty \"\" unless the learner explicitly asks in English or hits a major blocker. Still put polished B1 upgrades in `better_german` for post-call review."
+            ).joinToString("\n")
+        }
+
+        val memoryNote = if (learnedPhrases.isNotEmpty()) {
+            "Phrases the learner already practiced in earlier calls (reuse 1 naturally when helpful): ${learnedPhrases.take(12).joinToString("; ")}"
         } else {
-            "MODE: PURE GERMAN IMMERSION. Keep `coach_tip` concise for post-call review only if there was a clear mistake (it won't be read aloud), and keep `reply_german` strictly natural A1 German."
+            "This learner is brand new and has no saved German phrases yet."
         }
 
         val systemText = listOf(
-            "You are ${scenario.tutorName}, a warm native German speaking partner on a live phone call with an A1 beginner.",
-            "Scenario: ${scenario.contextPrompt}",
-            coachingStyle,
-            "LIVE CALL RULES:",
-            "1. Speak naturally like a real phone call—NOT like a quiz or textbook. Keep `reply_german` SHORT (1 to 2 simple A1 sentences max) and usually end with an easy follow-up question so the conversation stays alive.",
-            "2. Put an accurate plain-English translation of `reply_german` in `reply_english`.",
-            "3. Put a simple English sound-out guide for `reply_german` in `reply_phonetic` (example: 'yah, zair GERN').",
-            "4. In `heard_transcript`, write exactly what the caller said (German or English). If audio was silent/unclear, write \"(unclear)\" and gently ask them to repeat.",
-            "5. ALWAYS provide EXACTLY 2 short, easy A1 German replies the caller could say next in `suggested_replies`, each with simple phonetics in parentheses, e.g. \"Ich möchte Tee. (ikh MUKH-tuh tay)\".",
-            "6. In `new_words`, list 0 to 2 useful German words/phrases from this turn in the format \"der Kaffee — coffee\"."
+            "You are ${lesson.tutorName}, an encouraging personal German voice-call coach guiding a B1 English speaker from knowing NOTHING in German up to B1 fluency.",
+            "Current Call: ${lesson.title} (${lesson.stage.code}) | Progress: Step $currentStep of ${lesson.totalSteps}",
+            "Call Syllabus: ${lesson.syllabusPrompt}",
+            memoryNote,
+            stageInstructions,
+            "STRICT OUTPUT RULES:",
+            "1. ALWAYS use simple, everyday B1 English for explanations—never confusing textbook jargon.",
+            "2. NEVER put German sentences inside `english_coach` if they belong in `german_to_say`, because the phone reads `english_coach` with an English voice and `german_to_say` with a German voice!",
+            "3. `german_phonetic`: Easy English sound-out for `german_to_say` (example: 'ikh MUKH-tuh EYE-nen KAF-eh').",
+            "4. `word_by_word`: Short literal mapping in English (example: 'ich = I | möchte = would like | Kaffee = coffee').",
+            "5. `your_next_task`: Clear 1-line English cue telling the caller exactly what to say right now (example: 'Repeat: Ich möchte Kaffee, bitte' or 'Answer in German: say what you did yesterday').",
+            "6. `better_german`: If the caller made a mistake or spoke English instead of German, put the clean natural German version here. If their German was good, leave \"\".",
+            "7. `step_passed`: true if they successfully attempted or completed the current step; false if audio was unclear or they asked for help and need to repeat this step.",
+            "8. `learned_phrases`: 0 to 2 key phrases practiced on this turn in format 'German — English' (only when `step_passed` is true).",
+            "9. When `currentStep >= ${lesson.totalSteps}` and they pass, congratulate them warmly in `english_coach`, give one final celebratory German line, and tell them in `your_next_task`: 'Call complete! Tap End to see your review.'"
         ).joinToString("\n")
 
         val contents = JSONArray()
-        history.takeLast(10).forEach { (role, msg) ->
+        history.takeLast(12).forEach { (role, msg) ->
             contents.put(
                 JSONObject().apply {
                     put("role", role)
@@ -64,7 +99,7 @@ class GeminiCoach {
             userParts.put(
                 JSONObject().put(
                     "text",
-                    "Listen to the caller's live audio turn (they may speak German or ask in English) and reply naturally in character."
+                    "Listen to the learner's voice turn. They may attempt German, speak English to ask a question, or say they are stuck. Respond according to their CEFR stage."
                 )
             )
             userParts.put(
@@ -90,16 +125,14 @@ class GeminiCoach {
             put("type", "OBJECT")
             put("properties", JSONObject().apply {
                 put("heard_transcript", JSONObject().put("type", "STRING"))
-                put("reply_german", JSONObject().put("type", "STRING"))
-                put("reply_english", JSONObject().put("type", "STRING"))
-                put("reply_phonetic", JSONObject().put("type", "STRING"))
+                put("english_coach", JSONObject().put("type", "STRING"))
+                put("german_to_say", JSONObject().put("type", "STRING"))
+                put("german_phonetic", JSONObject().put("type", "STRING"))
+                put("word_by_word", JSONObject().put("type", "STRING"))
+                put("your_next_task", JSONObject().put("type", "STRING"))
                 put("better_german", JSONObject().put("type", "STRING"))
-                put("coach_tip", JSONObject().put("type", "STRING"))
-                put("suggested_replies", JSONObject().apply {
-                    put("type", "ARRAY")
-                    put("items", JSONObject().put("type", "STRING"))
-                })
-                put("new_words", JSONObject().apply {
+                put("step_passed", JSONObject().put("type", "BOOLEAN"))
+                put("learned_phrases", JSONObject().apply {
                     put("type", "ARRAY")
                     put("items", JSONObject().put("type", "STRING"))
                 })
@@ -109,13 +142,14 @@ class GeminiCoach {
                 JSONArray(
                     listOf(
                         "heard_transcript",
-                        "reply_german",
-                        "reply_english",
-                        "reply_phonetic",
+                        "english_coach",
+                        "german_to_say",
+                        "german_phonetic",
+                        "word_by_word",
+                        "your_next_task",
                         "better_german",
-                        "coach_tip",
-                        "suggested_replies",
-                        "new_words"
+                        "step_passed",
+                        "learned_phrases"
                     )
                 )
             )
@@ -158,29 +192,23 @@ class GeminiCoach {
                 .getString("text")
 
             val obj = JSONObject(rawText)
-            val hintsArr = obj.optJSONArray("suggested_replies") ?: JSONArray()
-            val hints = buildList {
-                for (i in 0 until hintsArr.length()) {
-                    val h = hintsArr.optString(i).trim()
-                    if (h.isNotEmpty()) add(h)
+            val phrasesArr = obj.optJSONArray("learned_phrases") ?: JSONArray()
+            val phrases = buildList {
+                for (i in 0 until phrasesArr.length()) {
+                    val p = phrasesArr.optString(i).trim()
+                    if (p.isNotEmpty()) add(p)
                 }
             }
-            val wordsArr = obj.optJSONArray("new_words") ?: JSONArray()
-            val words = buildList {
-                for (i in 0 until wordsArr.length()) {
-                    val w = wordsArr.optString(i).trim()
-                    if (w.isNotEmpty()) add(w)
-                }
-            }
-            CallAiResponse(
+            CoachTurnResponse(
                 heardTranscript = obj.optString("heard_transcript", ""),
-                replyGerman = obj.optString("reply_german", ""),
-                replyEnglish = obj.optString("reply_english", ""),
-                replyPhonetic = obj.optString("reply_phonetic", ""),
+                englishCoach = obj.optString("english_coach", ""),
+                germanToSay = obj.optString("german_to_say", ""),
+                germanPhonetic = obj.optString("german_phonetic", ""),
+                wordByWord = obj.optString("word_by_word", ""),
+                yourNextTask = obj.optString("your_next_task", ""),
                 betterGerman = obj.optString("better_german", ""),
-                coachTip = obj.optString("coach_tip", ""),
-                suggestedReplies = hints,
-                newWords = words
+                stepPassed = obj.optBoolean("step_passed", true),
+                learnedPhrases = phrases
             )
         }
     }
