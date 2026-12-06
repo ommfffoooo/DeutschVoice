@@ -45,6 +45,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -67,6 +68,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -107,7 +109,7 @@ class MainActivity : ComponentActivity() {
                     onSurface = Color(0xFFF4F4F6)
                 )
             ) {
-                DeutschCallApp(
+                DeutschZeroToB1App(
                     storage = storage,
                     speaker = speaker,
                     recorder = recorder,
@@ -134,56 +136,57 @@ private val GlassSurfaceBrush = Brush.verticalGradient(
 )
 private val CallGreen = Color(0xFF30D158)
 private val CallRed = Color(0xFFFF375F)
+private val WarmAmber = Color(0xFFFED7AA)
 
-private enum class AppScreen { LOBBY, ACTIVE_CALL, SUMMARY, HISTORY }
+private enum class AppScreen { PATH_LOBBY, ACTIVE_CALL, CALL_REVIEW, HISTORY }
 
 @Composable
-fun DeutschCallApp(
+fun DeutschZeroToB1App(
     storage: AppStorage,
     speaker: CallVoiceSpeaker,
     recorder: HandsFreeCallRecorder,
     coach: GeminiCoach
 ) {
     val context = LocalContext.current
-    var screen by remember { mutableStateOf(AppScreen.LOBBY) }
+    var screen by remember { mutableStateOf(AppScreen.PATH_LOBBY) }
     var apiKey by remember { mutableStateOf(storage.getApiKey()) }
-    var callMode by remember { mutableStateOf(CallMode.GUIDED) }
-    var activeScenario by remember { mutableStateOf(CallScenarios.presets.first()) }
-    var pendingScenario by remember { mutableStateOf<CallScenario?>(null) }
-
-    var savedWords by remember { mutableStateOf(storage.loadSavedWords()) }
+    var completedIds by remember { mutableStateOf(storage.loadCompletedLessonIds()) }
+    var learnedPhrases by remember { mutableStateOf(storage.loadLearnedPhrases()) }
     var callHistory by remember { mutableStateOf(storage.loadCallHistory()) }
+
+    var activeLesson by remember { mutableStateOf(ZeroToB1Curriculum.calls.first()) }
+    var pendingLesson by remember { mutableStateOf<CallLesson?>(null) }
     var reviewRecord by remember { mutableStateOf<CallRecord?>(null) }
-    var lobbyNotice by remember { mutableStateOf("") }
+    var notice by remember { mutableStateOf("") }
 
     val micPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        val target = pendingScenario
-        pendingScenario = null
+        val target = pendingLesson
+        pendingLesson = null
         if (granted && target != null) {
-            activeScenario = target
+            activeLesson = target
             screen = AppScreen.ACTIVE_CALL
         } else {
-            lobbyNotice = "Microphone permission is needed to start a voice call."
+            notice = "Microphone permission is required for voice calls."
         }
     }
 
-    fun startCall(scenario: CallScenario) {
+    fun startCall(lesson: CallLesson) {
         if (apiKey.isBlank()) {
-            lobbyNotice = "Add your Gemini API key first."
+            notice = "Save your Gemini API key first."
             return
         }
-        lobbyNotice = ""
+        notice = ""
         val granted = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            activeScenario = scenario
+            activeLesson = lesson
             screen = AppScreen.ACTIVE_CALL
         } else {
-            pendingScenario = scenario
+            pendingLesson = lesson
             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -193,16 +196,15 @@ fun DeutschCallApp(
             .fillMaxSize()
             .background(BgDarkGrey)
     ) {
-        // Ambient graphite lighting behind frosted glass layers
         Canvas(modifier = Modifier.fillMaxSize()) {
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(Color(0x26FFFFFF), Color(0x0D9CA3AF), Color.Transparent),
-                    center = Offset(size.width * 0.5f, size.height * 0.16f),
-                    radius = size.width * 0.7f
+                    center = Offset(size.width * 0.5f, size.height * 0.14f),
+                    radius = size.width * 0.72f
                 ),
-                radius = size.width * 0.7f,
-                center = Offset(size.width * 0.5f, size.height * 0.16f)
+                radius = size.width * 0.72f,
+                center = Offset(size.width * 0.5f, size.height * 0.14f)
             )
             drawCircle(
                 brush = Brush.radialGradient(
@@ -216,63 +218,75 @@ fun DeutschCallApp(
         }
 
         when (screen) {
-            AppScreen.LOBBY -> CallLobbyScreen(
+            AppScreen.PATH_LOBBY -> ZeroToB1LobbyScreen(
                 apiKey = apiKey,
                 onSaveApiKey = {
                     apiKey = it
                     storage.saveApiKey(it)
-                    lobbyNotice = "API key saved."
+                    notice = "API key saved."
                 },
-                callMode = callMode,
-                onCallModeChange = { callMode = it },
-                savedWords = savedWords,
-                onRemoveWord = { savedWords = storage.removeSavedWord(it) },
+                completedIds = completedIds,
+                learnedPhrases = learnedPhrases,
+                onRemovePhrase = { learnedPhrases = storage.removeLearnedPhrase(it) },
                 hasHistory = callHistory.isNotEmpty(),
                 onOpenHistory = { screen = AppScreen.HISTORY },
-                notice = lobbyNotice,
+                notice = notice,
                 onStartCall = { startCall(it) }
             )
 
-            AppScreen.ACTIVE_CALL -> ActiveVoiceCallScreen(
+            AppScreen.ACTIVE_CALL -> GuidedVoiceCallScreen(
                 apiKey = apiKey,
-                scenario = activeScenario,
-                callMode = callMode,
+                lesson = activeLesson,
+                learnedPhrases = learnedPhrases,
                 speaker = speaker,
                 recorder = recorder,
                 coach = coach,
-                onNewWords = { words ->
-                    if (words.isNotEmpty()) savedWords = storage.addSavedWords(words)
+                onLearnedPhrases = { phrases ->
+                    if (phrases.isNotEmpty()) {
+                        learnedPhrases = storage.addLearnedPhrases(phrases)
+                    }
                 },
-                onEndCall = { durationSec, turns ->
-                    val record = CallRecord(
-                        id = "call_${System.currentTimeMillis()}",
-                        scenarioTitle = activeScenario.title,
+                onEndCall = { durationSec, passedSteps, turns ->
+                    if (passedSteps >= 4 && activeLesson.number > 0) {
+                        completedIds = storage.markLessonCompleted(activeLesson.id)
+                    }
+                    val rec = CallRecord(
+                        id = "rec_${System.currentTimeMillis()}",
+                        lessonId = activeLesson.id,
+                        title = activeLesson.title,
+                        stageCode = activeLesson.stage.code,
                         durationSec = durationSec,
-                        timestamp = System.currentTimeMillis(),
+                        completedSteps = passedSteps,
+                        totalSteps = activeLesson.totalSteps,
                         turns = turns
                     )
                     if (turns.size > 1) {
-                        callHistory = storage.saveCallRecord(record)
+                        callHistory = storage.saveCallRecord(rec)
                     }
-                    reviewRecord = record
-                    screen = AppScreen.SUMMARY
+                    reviewRecord = rec
+                    screen = AppScreen.CALL_REVIEW
                 }
             )
 
-            AppScreen.SUMMARY -> CallSummaryScreen(
+            AppScreen.CALL_REVIEW -> CallReviewScreen(
                 record = reviewRecord,
                 speaker = speaker,
-                onCallAgain = { startCall(activeScenario) },
-                onBackHome = { screen = AppScreen.LOBBY }
+                onNextCall = {
+                    val next = ZeroToB1Curriculum.calls.firstOrNull { it.id !in completedIds }
+                        ?: activeLesson
+                    startCall(next)
+                },
+                onCallAgain = { startCall(activeLesson) },
+                onBackHome = { screen = AppScreen.PATH_LOBBY }
             )
 
             AppScreen.HISTORY -> CallHistoryScreen(
                 records = callHistory,
                 onSelectRecord = {
                     reviewRecord = it
-                    screen = AppScreen.SUMMARY
+                    screen = AppScreen.CALL_REVIEW
                 },
-                onBack = { screen = AppScreen.LOBBY }
+                onBack = { screen = AppScreen.PATH_LOBBY }
             )
         }
     }
@@ -280,22 +294,37 @@ fun DeutschCallApp(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CallLobbyScreen(
+private fun ZeroToB1LobbyScreen(
     apiKey: String,
     onSaveApiKey: (String) -> Unit,
-    callMode: CallMode,
-    onCallModeChange: (CallMode) -> Unit,
-    savedWords: List<String>,
-    onRemoveWord: (String) -> Unit,
+    completedIds: Set<String>,
+    learnedPhrases: List<String>,
+    onRemovePhrase: (String) -> Unit,
     hasHistory: Boolean,
     onOpenHistory: () -> Unit,
     notice: String,
-    onStartCall: (CallScenario) -> Unit
+    onStartCall: (CallLesson) -> Unit
 ) {
     var showKeyDrawer by remember { mutableStateOf(apiKey.isBlank()) }
     var keyDraft by remember { mutableStateOf(apiKey) }
+    var selectedStage by remember { mutableStateOf(CefrStage.A0) }
     var customTopic by remember { mutableStateOf("") }
     val scroll = rememberScrollState()
+
+    val nextCall = ZeroToB1Curriculum.calls.firstOrNull { it.id !in completedIds }
+        ?: ZeroToB1Curriculum.calls.last()
+    val totalCalls = ZeroToB1Curriculum.calls.size
+    val doneCount = completedIds.count { id -> ZeroToB1Curriculum.calls.any { it.id == id } }
+    val currentLevelLabel = when {
+        doneCount < 4 -> "A0 Absolute Zero"
+        doneCount < 8 -> "A1 Survival"
+        doneCount < 12 -> "A2 Everyday"
+        else -> "B1 Fluency"
+    }
+
+    LaunchedEffect(nextCall.stage) {
+        selectedStage = nextCall.stage
+    }
 
     Column(
         modifier = Modifier
@@ -329,18 +358,13 @@ private fun CallLobbyScreen(
                         Text("✦", color = Color.White, fontSize = 14.sp)
                     }
                     Spacer(Modifier.width(9.dp))
-                    Text(
-                        "DeutschVoice",
-                        color = TextMain,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (hasHistory) {
-                        GlassChip(label = "Calls", onClick = onOpenHistory)
+                    Column {
+                        Text("DeutschVoice", color = TextMain, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("Zero → B1 Coach", color = TextMuted, fontSize = 11.sp)
                     }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (hasHistory) GlassChip(label = "History", onClick = onOpenHistory)
                     GlassChip(
                         label = "API Key",
                         active = showKeyDrawer,
@@ -353,7 +377,7 @@ private fun CallLobbyScreen(
         if (showKeyDrawer) {
             GlassPanel(borderColor = GlassBorderStrong) {
                 Text(
-                    "GEMINI API KEY (SAVED ON DEVICE)",
+                    "GEMINI API KEY (SAVED ONLY ON YOUR PHONE)",
                     color = TextMuted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -384,26 +408,80 @@ private fun CallLobbyScreen(
         }
 
         if (notice.isNotBlank()) {
-            Text(notice, color = Color(0xFFFED7AA), fontSize = 13.sp, modifier = Modifier.padding(horizontal = 4.dp))
+            Text(notice, color = WarmAmber, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 4.dp))
         }
 
-        // Hero title
-        Column(modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)) {
-            Text(
-                "Live German Calls",
-                color = Color.White,
-                fontSize = 26.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.5).sp
+        // Hero Progress + Primary "Start Next Call" Card
+        GlassPanel(borderColor = GlassBorderStrong) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "YOUR LEVEL: $currentLevelLabel",
+                    color = WarmAmber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp
+                )
+                Text(
+                    "$doneCount / $totalCalls Calls",
+                    color = TextMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { (doneCount.toFloat() / totalCalls.toFloat()).coerceIn(0.03f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(CircleShape),
+                color = CallGreen,
+                trackColor = Color(0x1FFFFFFF),
+                strokeCap = StrokeCap.Round
             )
+            Spacer(Modifier.height(14.dp))
             Text(
-                "Hands-free voice calls that listen, reply, and fix your German naturally.",
+                "NEXT CALL · #${nextCall.number} (${nextCall.stage.code})",
                 color = TextMuted,
-                fontSize = 14.sp
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp
             )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                nextCall.title,
+                color = Color.White,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(nextCall.goal, color = TextMuted, fontSize = 13.sp)
+            Spacer(Modifier.height(4.dp))
+            Text(nextCall.stage.ratioNote, color = Color(0xFF86EFAC), fontSize = 12.sp)
+            Spacer(Modifier.height(14.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(CircleShape)
+                    .background(CallGreen)
+                    .clickable { onStartCall(nextCall) }
+                    .padding(vertical = 14.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "📞  Start Call #${nextCall.number} with ${nextCall.tutorName}",
+                    color = Color.Black,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
-        // Mode Toggle (A1 Guided vs Pure German)
+        // CEFR Stage Selector (A0 / A1 / A2 / B1)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -413,37 +491,89 @@ private fun CallLobbyScreen(
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            CallMode.entries.forEach { m ->
-                val selected = callMode == m
+            CefrStage.entries.forEach { st ->
+                val active = selectedStage == st
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(
-                            if (selected) Color(0x2EFFFFFF) else Color.Transparent
-                        )
-                        .clickable { onCallModeChange(m) }
+                        .background(if (active) Color(0x2EFFFFFF) else Color.Transparent)
+                        .clickable { selectedStage = st }
                         .padding(vertical = 9.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        m.label,
-                        color = if (selected) Color.White else TextMuted,
+                        st.code,
+                        color = if (active) Color.White else TextMuted,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }
         }
 
-        // Custom Call Topic Bar
+        Text(
+            "${selectedStage.code}: ${selectedStage.title.uppercase()}  ·  ${selectedStage.ratioNote}",
+            color = TextMuted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.7.sp,
+            modifier = Modifier.padding(start = 4.dp)
+        )
+
+        // Stage Call List
+        ZeroToB1Curriculum.calls.filter { it.stage == selectedStage }.forEach { call ->
+            val isDone = call.id in completedIds
+            GlassPanel(
+                borderColor = if (call.id == nextCall.id) GlassBorderStrong else GlassBorder,
+                modifier = Modifier.clickable { onStartCall(call) }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            "Call ${call.number} · ${call.title}",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(call.goal, color = TextMuted, fontSize = 13.sp)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(if (isDone) Color(0x2E30D158) else Color(0x1CFFFFFF))
+                            .border(
+                                1.dp,
+                                if (isDone) Color(0x6630D158) else GlassBorder,
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (isDone) "✓" else "📞",
+                            color = if (isDone) Color(0xFF86EFAC) else Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
+        // Custom Call at Selected Stage
         GlassPanel {
             Text(
-                "CALL ABOUT ANYTHING",
+                "CUSTOM ${selectedStage.code} CALL ON ANY TOPIC",
                 color = TextMuted,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 0.9.sp
+                letterSpacing = 0.8.sp
             )
             Spacer(Modifier.height(8.dp))
             Row(
@@ -453,11 +583,11 @@ private fun CallLobbyScreen(
                 GlassInput(
                     value = customTopic,
                     onValueChange = { customTopic = it },
-                    placeholder = "e.g. ordering pizza, my job, travel...",
+                    placeholder = "e.g. talking about my job, ordering food...",
                     modifier = Modifier.weight(1f),
                     onDone = {
                         if (customTopic.isNotBlank()) {
-                            onStartCall(CallScenarios.custom(customTopic))
+                            onStartCall(ZeroToB1Curriculum.customCall(customTopic, selectedStage))
                         }
                     }
                 )
@@ -466,7 +596,7 @@ private fun CallLobbyScreen(
                         .clip(CircleShape)
                         .background(if (customTopic.isNotBlank()) CallGreen else Color(0x26FFFFFF))
                         .clickable(enabled = customTopic.isNotBlank()) {
-                            onStartCall(CallScenarios.custom(customTopic))
+                            onStartCall(ZeroToB1Curriculum.customCall(customTopic, selectedStage))
                         }
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
@@ -480,119 +610,75 @@ private fun CallLobbyScreen(
             }
         }
 
-        // Preset Call Cards
-        Text(
-            "PICK A CALL SCENARIO",
-            color = TextMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 1.sp,
-            modifier = Modifier.padding(start = 4.dp)
-        )
-
-        CallScenarios.presets.forEach { scenario ->
-            GlassPanel(
-                modifier = Modifier.clickable { onStartCall(scenario) }
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(
-                            scenario.title,
-                            color = Color.White,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            scenario.subtitle,
-                            color = TextMuted,
-                            fontSize = 13.sp
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x2930D158))
-                            .border(1.dp, Color(0x6630D158), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("📞", fontSize = 18.sp)
-                    }
-                }
-            }
-        }
-
-        // Phrases collected from past calls
-        if (savedWords.isNotEmpty()) {
+        // Learned Memory Bank (reused automatically by AI in future calls)
+        if (learnedPhrases.isNotEmpty()) {
             GlassPanel {
                 Text(
-                    "PHRASES FROM YOUR CALLS (TAP TO CLEAR)",
+                    "YOUR GERMAN MEMORY BANK (${learnedPhrases.size} PHRASES · TAP TO REMOVE)",
                     color = TextMuted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.9.sp
+                    letterSpacing = 0.8.sp
                 )
                 Spacer(Modifier.height(8.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    savedWords.take(12).forEach { word ->
-                        GlassChip(label = "$word ×", onClick = { onRemoveWord(word) })
+                    learnedPhrases.take(14).forEach { phrase ->
+                        GlassChip(label = "$phrase ×", onClick = { onRemovePhrase(phrase) })
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
     }
 }
 
 @Composable
-private fun ActiveVoiceCallScreen(
+private fun GuidedVoiceCallScreen(
     apiKey: String,
-    scenario: CallScenario,
-    callMode: CallMode,
+    lesson: CallLesson,
+    learnedPhrases: List<String>,
     speaker: CallVoiceSpeaker,
     recorder: HandsFreeCallRecorder,
     coach: GeminiCoach,
-    onNewWords: (List<String>) -> Unit,
-    onEndCall: (Int, List<CallTurn>) -> Unit
+    onLearnedPhrases: (List<String>) -> Unit,
+    onEndCall: (Int, Int, List<CallTurn>) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val scroll = rememberScrollState()
+
     var phase by remember { mutableStateOf(CallPhase.CONNECTING) }
     var elapsedSec by remember { mutableIntStateOf(0) }
     var micLevel by remember { mutableFloatStateOf(0f) }
     var isMuted by remember { mutableStateOf(false) }
-    var subtitleMode by remember { mutableStateOf(SubtitleMode.BOTH) }
-    var slowVoice by remember { mutableStateOf(true) }
-    var showHints by remember { mutableStateOf(false) }
+    var hideGermanHint by remember { mutableStateOf(false) }
     var showTypeBar by remember { mutableStateOf(false) }
     var typedText by remember { mutableStateOf("") }
     var callError by remember { mutableStateOf("") }
 
+    var passedSteps by remember { mutableIntStateOf(0) }
     val turns = remember { mutableStateListOf<CallTurn>() }
     val aiHistory = remember { mutableStateListOf<Pair<String, String>>() }
 
-    var currentGerman by remember { mutableStateOf(scenario.openingGerman) }
-    var currentEnglish by remember { mutableStateOf(scenario.openingEnglish) }
-    var currentPhonetic by remember { mutableStateOf(scenario.openingPhonetic) }
-    var lastBetterGerman by remember { mutableStateOf("") }
-    var lastCoachTip by remember { mutableStateOf("") }
-    var hints by remember { mutableStateOf(scenario.openingHints) }
+    var coachEnglish by remember { mutableStateOf(lesson.openingCoachEnglish) }
+    var targetGerman by remember { mutableStateOf(lesson.openingGerman) }
+    var phonetic by remember { mutableStateOf(lesson.openingPhonetic) }
+    var wordByWord by remember { mutableStateOf(lesson.openingWordByWord) }
+    var nextTask by remember { mutableStateOf(lesson.openingTask) }
+    var betterGerman by remember { mutableStateOf("") }
 
-    val germanSpeed = if (slowVoice) 0.78f else 0.96f
+    // Safe holder for mutually recursive call loop callbacks (no local lateinit)
+    val callLoop = remember {
+        object {
+            var listen: () -> Unit = {}
+            var send: (String?, String?) -> Unit = { _, _ -> }
+        }
+    }
 
-    // Declare recursive call loop functions via references
-    lateinit var beginListening: () -> Unit
-    lateinit var sendTurn: (String?, String?) -> Unit
-
-    beginListening = {
+    callLoop.listen = {
         if (isMuted) {
             phase = CallPhase.MUTED
         } else {
@@ -602,79 +688,85 @@ private fun ActiveVoiceCallScreen(
                 onLevel = { lvl -> micLevel = lvl },
                 onAutoCaptured = { wavB64 ->
                     if (wavB64.isNotBlank()) {
-                        sendTurn(null, wavB64)
+                        callLoop.send(null, wavB64)
                     } else {
-                        beginListening()
+                        callLoop.listen()
                     }
                 }
             )
             if (!started) {
-                callError = "Microphone busy — tap Mute/Unmute to retry."
+                callError = "Microphone unavailable — tap Mute/Unmute to retry."
                 phase = CallPhase.MUTED
             }
         }
     }
 
-    sendTurn = { text, wavBase64 ->
+    callLoop.send = { text, wavBase64 ->
         phase = CallPhase.THINKING
-        showHints = false
         callError = ""
         scope.launch {
             try {
+                val nextStepNum = (passedSteps + 1).coerceAtMost(lesson.totalSteps)
                 val res = coach.respondInCall(
                     apiKey = apiKey,
-                    scenario = scenario,
-                    callMode = callMode,
+                    lesson = lesson,
+                    currentStep = nextStepNum,
+                    learnedPhrases = learnedPhrases,
                     history = aiHistory.toList(),
                     textInput = text,
                     audioWavBase64 = wavBase64
                 )
 
-                val userHeard = res.heardTranscript.ifBlank { text ?: "(audio)" }
+                val heard = res.heardTranscript.ifBlank { text ?: "(audio)" }
                 turns.add(
                     CallTurn(
                         isUser = true,
-                        german = userHeard,
+                        spokenText = heard,
                         betterGerman = res.betterGerman,
-                        coachTip = res.coachTip
+                        coachEnglish = res.englishCoach
                     )
                 )
                 turns.add(
                     CallTurn(
                         isUser = false,
-                        german = res.replyGerman,
-                        english = res.replyEnglish,
-                        phonetic = res.replyPhonetic
+                        spokenText = res.germanToSay,
+                        coachEnglish = res.englishCoach,
+                        phonetic = res.germanPhonetic,
+                        wordByWord = res.wordByWord
                     )
                 )
 
-                aiHistory.add("user" to userHeard)
-                aiHistory.add("model" to res.replyGerman)
+                aiHistory.add("user" to heard)
+                aiHistory.add("model" to "${res.englishCoach} ${res.germanToSay}".trim())
 
-                currentGerman = res.replyGerman
-                currentEnglish = res.replyEnglish
-                currentPhonetic = res.replyPhonetic
-                lastBetterGerman = res.betterGerman
-                lastCoachTip = res.coachTip
-                if (res.suggestedReplies.isNotEmpty()) hints = res.suggestedReplies
-                if (res.newWords.isNotEmpty()) onNewWords(res.newWords)
+                if (res.stepPassed && passedSteps < lesson.totalSteps) {
+                    passedSteps++
+                }
+                if (res.learnedPhrases.isNotEmpty()) {
+                    onLearnedPhrases(res.learnedPhrases)
+                }
+
+                coachEnglish = res.englishCoach
+                targetGerman = res.germanToSay
+                phonetic = res.germanPhonetic
+                wordByWord = res.wordByWord
+                nextTask = res.yourNextTask
+                betterGerman = res.betterGerman
 
                 phase = CallPhase.SPEAKING
-                val spokenCoach = if (callMode == CallMode.GUIDED) res.coachTip else ""
-                speaker.speakTurn(
-                    englishCoach = spokenCoach,
-                    germanReply = res.replyGerman,
-                    germanRate = germanSpeed,
-                    onFinished = { beginListening() }
+                speaker.speakCoachAndGerman(
+                    englishCoach = res.englishCoach,
+                    germanPhrase = res.germanToSay,
+                    germanRate = lesson.stage.germanSpeechRate,
+                    onFinished = { callLoop.listen() }
                 )
             } catch (e: Exception) {
-                callError = e.message ?: "Connection issue — try speaking again."
-                beginListening()
+                callError = e.message ?: "Network error — try speaking again."
+                callLoop.listen()
             }
         }
     }
 
-    // Call duration timer
     LaunchedEffect(Unit) {
         while (true) {
             delay(1000)
@@ -682,24 +774,24 @@ private fun ActiveVoiceCallScreen(
         }
     }
 
-    // Start the call with tutor's natural greeting
-    LaunchedEffect(scenario.id) {
+    LaunchedEffect(lesson.id) {
         turns.add(
             CallTurn(
                 isUser = false,
-                german = scenario.openingGerman,
-                english = scenario.openingEnglish,
-                phonetic = scenario.openingPhonetic
+                spokenText = lesson.openingGerman,
+                coachEnglish = lesson.openingCoachEnglish,
+                phonetic = lesson.openingPhonetic,
+                wordByWord = lesson.openingWordByWord
             )
         )
-        aiHistory.add("model" to scenario.openingGerman)
+        aiHistory.add("model" to "${lesson.openingCoachEnglish} ${lesson.openingGerman}")
         delay(350)
         phase = CallPhase.SPEAKING
-        speaker.speakTurn(
-            englishCoach = "",
-            germanReply = scenario.openingGerman,
-            germanRate = germanSpeed,
-            onFinished = { beginListening() }
+        speaker.speakCoachAndGerman(
+            englishCoach = lesson.openingCoachEnglish,
+            germanPhrase = lesson.openingGerman,
+            germanRate = lesson.stage.germanSpeechRate,
+            onFinished = { callLoop.listen() }
         )
     }
 
@@ -721,201 +813,224 @@ private fun ActiveVoiceCallScreen(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Top Call Bar
+        // Top Call Bar + Lesson Progress
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    scenario.tutorName,
+                    "${lesson.tutorName} · ${lesson.stage.code}",
                     color = Color.White,
-                    fontSize = 19.sp,
+                    fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    "${scenario.title} · $timerText",
+                    "${lesson.title} · $timerText",
                     color = TextMuted,
                     fontSize = 12.sp
                 )
             }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                GlassChip(
-                    label = if (slowVoice) "0.8x" else "1.0x",
-                    onClick = { slowVoice = !slowVoice }
-                )
-                GlassChip(
-                    label = subtitleMode.label,
-                    active = subtitleMode != SubtitleMode.HIDDEN,
-                    onClick = {
-                        subtitleMode = when (subtitleMode) {
-                            SubtitleMode.BOTH -> SubtitleMode.GERMAN_ONLY
-                            SubtitleMode.GERMAN_ONLY -> SubtitleMode.HIDDEN
-                            SubtitleMode.HIDDEN -> SubtitleMode.BOTH
-                        }
-                    }
-                )
-            }
+            GlassChip(
+                label = if (hideGermanHint) "Show Text" else "Hide Text",
+                active = !hideGermanHint,
+                onClick = { hideGermanHint = !hideGermanHint }
+            )
         }
 
-        // Center Live Voice-Reactive Orb
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            LinearProgressIndicator(
+                progress = { (passedSteps.toFloat() / lesson.totalSteps.toFloat()).coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(5.dp)
+                    .clip(CircleShape),
+                color = CallGreen,
+                trackColor = Color(0x1FFFFFFF),
+                strokeCap = StrokeCap.Round
+            )
+            Text(
+                "$passedSteps/${lesson.totalSteps}",
+                color = TextMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+
+        // Scrollable Call Center (Orb + English Coach + German Sound-Out Card)
         Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(scroll),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
             VoiceCallOrb(phase = phase, micLevel = micLevel)
 
-            Spacer(Modifier.height(14.dp))
-
             Text(
                 when (phase) {
-                    CallPhase.CONNECTING -> "Connecting call..."
-                    CallPhase.SPEAKING -> "${scenario.tutorName} is speaking..."
-                    CallPhase.LISTENING -> "Listening — speak naturally"
-                    CallPhase.THINKING -> "Thinking..."
+                    CallPhase.CONNECTING -> "Connecting..."
+                    CallPhase.SPEAKING -> "${lesson.tutorName} is speaking..."
+                    CallPhase.LISTENING -> "Listening — speak now"
+                    CallPhase.THINKING -> "Checking your German..."
                     CallPhase.MUTED -> "Microphone muted"
                 },
                 color = if (phase == CallPhase.LISTENING) Color(0xFF86EFAC) else TextMuted,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
             )
 
             if (phase == CallPhase.LISTENING) {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
                 GlassChip(
                     label = "Tap when finished speaking",
                     onClick = {
                         scope.launch {
                             val b64 = withContext(Dispatchers.IO) { recorder.stopNowAndEncode() }
-                            if (b64.isNotBlank()) sendTurn(null, b64) else beginListening()
+                            if (b64.isNotBlank()) callLoop.send(null, b64) else callLoop.listen()
                         }
                     }
                 )
             }
 
             if (callError.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    callError,
-                    color = Color(0xFFFED7AA),
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center
-                )
+                Spacer(Modifier.height(6.dp))
+                Text(callError, color = WarmAmber, fontSize = 12.sp, textAlign = TextAlign.Center)
             }
 
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(14.dp))
 
-            // Live Glass Captions
-            if (subtitleMode != SubtitleMode.HIDDEN) {
-                GlassPanel(
-                    shape = RoundedCornerShape(22.dp),
-                    padding = PaddingValues(16.dp)
-                ) {
-                    Text(
-                        currentGerman,
-                        color = Color.White,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        lineHeight = 25.sp
-                    )
-                    if (subtitleMode == SubtitleMode.BOTH) {
-                        if (currentPhonetic.isNotBlank()) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                currentPhonetic,
-                                color = Color(0xFFA1A1AA),
-                                fontSize = 12.sp
-                            )
-                        }
-                        if (currentEnglish.isNotBlank()) {
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                currentEnglish,
-                                color = TextMuted,
-                                fontSize = 14.sp
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Inline Airlearn-style correction pill if caller made a mistake
-            if (lastCoachTip.isNotBlank() || lastBetterGerman.isNotBlank()) {
-                Spacer(Modifier.height(10.dp))
-                GlassPanel(
-                    shape = RoundedCornerShape(16.dp),
-                    borderColor = Color(0x4DFED7AA),
-                    padding = PaddingValues(12.dp)
-                ) {
-                    if (lastBetterGerman.isNotBlank()) {
-                        Text(
-                            "Better: $lastBetterGerman",
-                            color = Color(0xFFFED7AA),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    if (lastCoachTip.isNotBlank()) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(lastCoachTip, color = TextMain, fontSize = 13.sp)
-                    }
-                }
-            }
-
-            // "Stuck?" Mid-Call Suggested Replies
-            if (showHints && hints.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
+            // English Coaching Explanation (Clear B1 English)
+            if (coachEnglish.isNotBlank()) {
                 GlassPanel(
                     shape = RoundedCornerShape(18.dp),
-                    borderColor = GlassBorderStrong,
-                    padding = PaddingValues(12.dp)
+                    padding = PaddingValues(14.dp)
                 ) {
                     Text(
-                        "TRY SAYING (TAP TO HEAR SLOWLY)",
+                        "COACH (ENGLISH)",
                         color = TextMuted,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.8.sp
                     )
-                    Spacer(Modifier.height(6.dp))
-                    hints.forEach { hint ->
-                        val germanOnly = hint.substringBefore("(").trim()
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        coachEnglish,
+                        color = TextMain,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+
+            // Target German + Phonetics + Word-by-Word Breakdown
+            if (!hideGermanHint && targetGerman.isNotBlank()) {
+                GlassPanel(
+                    shape = RoundedCornerShape(20.dp),
+                    borderColor = GlassBorderStrong,
+                    padding = PaddingValues(15.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            "• $hint",
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    recorder.cancel()
-                                    speaker.speakGerman(germanOnly, 0.72f) {
-                                        if (!isMuted) beginListening()
-                                    }
+                            "GERMAN",
+                            color = Color(0xFF86EFAC),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.9.sp
+                        )
+                        Text(
+                            "Tap to replay 🔊",
+                            color = TextMuted,
+                            fontSize = 11.sp,
+                            modifier = Modifier.clickable {
+                                recorder.cancel()
+                                phase = CallPhase.SPEAKING
+                                speaker.speakGerman(targetGerman, 0.72f) {
+                                    callLoop.listen()
                                 }
-                                .padding(vertical = 5.dp, horizontal = 4.dp)
+                            }
                         )
                     }
+                    Spacer(Modifier.height(5.dp))
+                    Text(
+                        targetGerman,
+                        color = Color.White,
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 27.sp
+                    )
+                    if (phonetic.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Say it like: $phonetic",
+                            color = WarmAmber,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    if (wordByWord.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(wordByWord, color = TextMuted, fontSize = 12.sp)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+
+            // Clear "Your Turn" Prompt
+            if (nextTask.isNotBlank()) {
+                GlassPanel(
+                    shape = RoundedCornerShape(16.dp),
+                    borderColor = Color(0x5530D158),
+                    padding = PaddingValues(12.dp)
+                ) {
+                    Text(
+                        "YOUR TURN: $nextTask",
+                        color = Color(0xFF86EFAC),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
+
+            if (betterGerman.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Natural fix: $betterGerman",
+                    color = WarmAmber,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
         }
 
-        // Optional Quick Text Input (silent fallback)
+        // Optional Silent Keyboard Input
         if (showTypeBar) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 10.dp),
+                    .padding(bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 GlassInput(
                     value = typedText,
                     onValueChange = { typedText = it },
-                    placeholder = "Type in German or ask in English...",
+                    placeholder = "Type German or ask in English...",
                     modifier = Modifier.weight(1f),
                     onDone = {
                         val clean = typedText.trim()
@@ -923,7 +1038,7 @@ private fun ActiveVoiceCallScreen(
                             typedText = ""
                             recorder.cancel()
                             speaker.stop()
-                            sendTurn(clean, null)
+                            callLoop.send(clean, null)
                         }
                     }
                 )
@@ -936,17 +1051,17 @@ private fun ActiveVoiceCallScreen(
                             typedText = ""
                             recorder.cancel()
                             speaker.stop()
-                            sendTurn(clean, null)
+                            callLoop.send(clean, null)
                         }
                     }
                 )
             }
         }
 
-        // iPhone-Style Frosted Glass Call Control Dock
+        // Dark-Grey Glass Call Controls
         GlassPanel(
             shape = RoundedCornerShape(32.dp),
-            padding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+            padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -963,7 +1078,7 @@ private fun ActiveVoiceCallScreen(
                             recorder.cancel()
                             phase = CallPhase.MUTED
                         } else if (phase == CallPhase.MUTED) {
-                            beginListening()
+                            callLoop.listen()
                         }
                     }
                 )
@@ -974,17 +1089,25 @@ private fun ActiveVoiceCallScreen(
                     onClick = {
                         recorder.cancel()
                         phase = CallPhase.SPEAKING
-                        speaker.speakGerman(currentGerman, 0.65f) {
-                            beginListening()
+                        speaker.speakGerman(targetGerman, 0.62f) {
+                            callLoop.listen()
                         }
                     }
                 )
 
                 CallCircleButton(
-                    icon = "💡",
-                    label = "Hint",
-                    active = showHints,
-                    onClick = { showHints = !showHints }
+                    icon = "❓",
+                    label = "Lost",
+                    onClick = {
+                        if (phase != CallPhase.THINKING) {
+                            recorder.cancel()
+                            speaker.stop()
+                            callLoop.send(
+                                "I am stuck and don't know what to say. Please break it down into tiny easy words in simple English and tell me exactly what to repeat.",
+                                null
+                            )
+                        }
+                    }
                 )
 
                 CallCircleButton(
@@ -1001,7 +1124,7 @@ private fun ActiveVoiceCallScreen(
                     onClick = {
                         recorder.cancel()
                         speaker.stop()
-                        onEndCall(elapsedSec, turns.toList())
+                        onEndCall(elapsedSec, passedSteps, turns.toList())
                     }
                 )
             }
@@ -1035,52 +1158,43 @@ private fun VoiceCallOrb(phase: CallPhase, micLevel: Float) {
         CallPhase.CONNECTING -> Color(0xFFA1A1AA)
     }
 
-    Box(modifier = Modifier.size(190.dp), contentAlignment = Alignment.Center) {
+    Box(modifier = Modifier.size(145.dp), contentAlignment = Alignment.Center) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val center = Offset(size.width / 2f, size.height / 2f)
             val baseRadius = size.minDimension * 0.28f
-            val dynamicBoost = if (phase == CallPhase.LISTENING) {
-                1f + smoothMic * 0.42f
-            } else if (phase == CallPhase.SPEAKING || phase == CallPhase.THINKING) {
-                breathe
-            } else {
-                1f
+            val boost = when (phase) {
+                CallPhase.LISTENING -> 1f + smoothMic * 0.42f
+                CallPhase.SPEAKING, CallPhase.THINKING -> breathe
+                else -> 1f
             }
 
-            // Outer ambient halo
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(ringColor.copy(alpha = 0.32f), Color.Transparent),
+                    colors = listOf(ringColor.copy(alpha = 0.30f), Color.Transparent),
                     center = center,
-                    radius = baseRadius * 1.9f * dynamicBoost
+                    radius = baseRadius * 1.85f * boost
                 ),
-                radius = baseRadius * 1.9f * dynamicBoost,
+                radius = baseRadius * 1.85f * boost,
                 center = center
             )
-
-            // Secondary ripple ring
             drawCircle(
                 color = ringColor.copy(alpha = 0.25f),
-                radius = baseRadius * 1.32f * dynamicBoost,
+                radius = baseRadius * 1.3f * boost,
                 center = center,
                 style = Stroke(width = 2.dp.toPx())
             )
-
-            // Dark liquid-glass core
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(Color(0xFF3F3F46), Color(0xFF18181B), Color(0xFF0C0C0F)),
                     center = Offset(center.x, center.y - baseRadius * 0.25f),
                     radius = baseRadius * 1.15f
                 ),
-                radius = baseRadius * dynamicBoost.coerceAtMost(1.16f),
+                radius = baseRadius * boost.coerceAtMost(1.15f),
                 center = center
             )
-
-            // Crisp specular glass rim
             drawCircle(
                 color = ringColor.copy(alpha = 0.72f),
-                radius = baseRadius * dynamicBoost.coerceAtMost(1.16f),
+                radius = baseRadius * boost.coerceAtMost(1.15f),
                 center = center,
                 style = Stroke(width = 1.8.dp.toPx())
             )
@@ -1089,17 +1203,18 @@ private fun VoiceCallOrb(phase: CallPhase, micLevel: Float) {
 }
 
 @Composable
-private fun CallSummaryScreen(
+private fun CallReviewScreen(
     record: CallRecord?,
     speaker: CallVoiceSpeaker,
+    onNextCall: () -> Unit,
     onCallAgain: () -> Unit,
     onBackHome: () -> Unit
 ) {
     val scroll = rememberScrollState()
     val turns = record?.turns.orEmpty()
-    val corrections = turns.filter { it.isUser && (it.betterGerman.isNotBlank() || it.coachTip.isNotBlank()) }
+    val fixes = turns.filter { it.isUser && it.betterGerman.isNotBlank() }
     val dur = record?.durationSec ?: 0
-    val durationLabel = "%02d:%02d".format(dur / 60, dur % 60)
+    val durText = "%02d:%02d".format(dur / 60, dur % 60)
 
     Column(
         modifier = Modifier
@@ -1110,95 +1225,85 @@ private fun CallSummaryScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        Text("Call Review", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
         Text(
-            "Call Review",
-            color = Color.White,
-            fontSize = 24.sp,
-            fontWeight = FontWeight.Bold
-        )
-        Text(
-            "${record?.scenarioTitle ?: "Voice Call"} · $durationLabel · ${turns.count { it.isUser }} spoken turns",
+            "${record?.stageCode ?: "A0"} · ${record?.title ?: "Call"} · $durText · ${record?.completedSteps ?: 0}/${record?.totalSteps ?: 8} steps",
             color = TextMuted,
             fontSize = 13.sp
         )
 
-        // Grammar & Fluency Fixes
         GlassPanel(borderColor = GlassBorderStrong) {
             Text(
-                "COACH CORRECTIONS",
-                color = Color(0xFFFED7AA),
+                "KEY CORRECTIONS (TAP TO HEAR)",
+                color = WarmAmber,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 0.9.sp
+                letterSpacing = 0.8.sp
             )
             Spacer(Modifier.height(8.dp))
-            if (corrections.isEmpty()) {
-                Text(
-                    "Clean call — no major corrections needed!",
-                    color = Color(0xFF86EFAC),
-                    fontSize = 14.sp
-                )
+            if (fixes.isEmpty()) {
+                Text("Solid call! No major fixes needed.", color = Color(0xFF86EFAC), fontSize = 14.sp)
             } else {
-                corrections.forEachIndexed { idx, fix ->
+                fixes.forEachIndexed { idx, f ->
                     if (idx > 0) {
                         Spacer(Modifier.height(8.dp))
                         HorizontalDivider(color = Color(0x1AFFFFFF))
                         Spacer(Modifier.height(8.dp))
                     }
-                    Text("You said: ${fix.german}", color = TextMuted, fontSize = 13.sp)
-                    if (fix.betterGerman.isNotBlank()) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            "Better: ${fix.betterGerman}  🔊",
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clickable {
-                                speaker.speakGerman(fix.betterGerman, 0.78f)
-                            }
-                        )
-                    }
-                    if (fix.coachTip.isNotBlank()) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(fix.coachTip, color = Color(0xFFFED7AA), fontSize = 13.sp)
-                    }
+                    Text("You said: ${f.spokenText}", color = TextMuted, fontSize = 13.sp)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "Better: ${f.betterGerman}  🔊",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable {
+                            speaker.speakGerman(f.betterGerman, 0.75f)
+                        }
+                    )
                 }
             }
         }
 
-        // Full Tappable Transcript
         GlassPanel {
             Text(
-                "CALL TRANSCRIPT (TAP GERMAN TO LISTEN)",
+                "CALL TRANSCRIPT (TAP TUTOR GERMAN TO REPLAY)",
                 color = TextMuted,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 0.9.sp
+                letterSpacing = 0.8.sp
             )
             Spacer(Modifier.height(10.dp))
             turns.forEach { t ->
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 5.dp)
+                        .padding(vertical = 4.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(if (t.isUser) Color(0x14FFFFFF) else Color(0x0DFFFFFF))
                         .clickable {
-                            if (!t.isUser) speaker.speakGerman(t.german, 0.78f)
+                            if (!t.isUser && t.spokenText.isNotBlank()) {
+                                speaker.speakGerman(t.spokenText, 0.75f)
+                            }
                         }
                         .padding(12.dp)
                 ) {
                     Text(
-                        if (t.isUser) "You" else "Tutor 🔊",
+                        if (t.isUser) "You" else "Coach 🔊",
                         color = TextMuted,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
                     )
-                    Spacer(Modifier.height(2.dp))
-                    Text(t.german, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                    if (t.english.isNotBlank()) {
+                    if (!t.isUser && t.coachEnglish.isNotBlank()) {
                         Spacer(Modifier.height(2.dp))
-                        Text(t.english, color = TextMuted, fontSize = 13.sp)
+                        Text(t.coachEnglish, color = TextMuted, fontSize = 13.sp)
+                    }
+                    if (t.spokenText.isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(t.spokenText, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    }
+                    if (!t.isUser && t.phonetic.isNotBlank()) {
+                        Text(t.phonetic, color = WarmAmber, fontSize = 12.sp)
                     }
                 }
             }
@@ -1206,7 +1311,7 @@ private fun CallSummaryScreen(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -1215,21 +1320,33 @@ private fun CallSummaryScreen(
                     .background(Color(0x1CFFFFFF))
                     .border(1.dp, GlassBorder, CircleShape)
                     .clickable { onBackHome() }
-                    .padding(vertical = 14.dp),
+                    .padding(vertical = 13.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Text("All Calls", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Text("Path", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
             }
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .clip(CircleShape)
-                    .background(CallGreen)
+                    .background(Color(0x28FFFFFF))
+                    .border(1.dp, GlassBorderStrong, CircleShape)
                     .clickable { onCallAgain() }
-                    .padding(vertical = 14.dp),
+                    .padding(vertical = 13.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Text("Call Again", color = Color.Black, fontWeight = FontWeight.Bold)
+                Text("Repeat", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1.2f)
+                    .clip(CircleShape)
+                    .background(CallGreen)
+                    .clickable { onNextCall() }
+                    .padding(vertical = 13.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("Next Call →", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
         }
     }
@@ -1256,7 +1373,7 @@ private fun CallHistoryScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("Recent Calls", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text("Past Calls", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
             GlassChip(label = "← Back", onClick = onBack)
         }
 
@@ -1268,9 +1385,18 @@ private fun CallHistoryScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text(rec.scenarioTitle, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                        Text("${rec.turns.count { it.isUser }} turns · $dur", color = TextMuted, fontSize = 12.sp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "${rec.stageCode} · ${rec.title}",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            "${rec.completedSteps}/${rec.totalSteps} steps · $dur",
+                            color = TextMuted,
+                            fontSize = 12.sp
+                        )
                     }
                     Text("Review →", color = TextMuted, fontSize = 13.sp)
                 }
@@ -1291,7 +1417,7 @@ private fun CallCircleButton(
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             modifier = Modifier
-                .size(54.dp)
+                .size(52.dp)
                 .clip(CircleShape)
                 .background(bg)
                 .border(
@@ -1302,7 +1428,7 @@ private fun CallCircleButton(
                 .clickable { onClick() },
             contentAlignment = Alignment.Center
         ) {
-            Text(icon, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text(icon, color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(4.dp))
         Text(label, color = TextMuted, fontSize = 11.sp)
