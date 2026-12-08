@@ -41,10 +41,22 @@ class AppStorage(context: Context) {
     fun incrementUnitRun(unitId: String): Map<String, Int> {
         val cur = loadUnitRuns().toMutableMap()
         cur[unitId] = (cur[unitId] ?: 0) + 1
-        val obj = JSONObject()
-        cur.forEach { (k, v) -> obj.put(k, v) }
-        prefs.edit().putString("unit_runs", obj.toString()).apply()
+        saveUnitRuns(cur)
         return cur
+    }
+
+    fun completeUnitNow(unitId: String): Map<String, Int> {
+        val cur = loadUnitRuns().toMutableMap()
+        val existing = cur[unitId] ?: 0
+        cur[unitId] = maxOf(existing, 3)
+        saveUnitRuns(cur)
+        return cur
+    }
+
+    private fun saveUnitRuns(map: Map<String, Int>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString("unit_runs", obj.toString()).apply()
     }
 
     fun loadSrsPhrases(): List<SrsPhrase> {
