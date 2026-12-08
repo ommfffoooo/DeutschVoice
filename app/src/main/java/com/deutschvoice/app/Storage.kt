@@ -28,10 +28,12 @@ class AppStorage(context: Context) {
         prefs.edit().putString("duolingo_position", clean).apply()
     }
 
-    fun getGlobalWordCount(): Int = prefs.getInt("global_word_count", 0)
+    fun getGlobalQuestionCount(): Int = prefs.getInt("global_question_count", 0)
 
-    private fun saveGlobalWordCount(count: Int) {
-        prefs.edit().putInt("global_word_count", count.coerceAtLeast(0)).apply()
+    fun addQuestionCount(delta: Int): Int {
+        val next = getGlobalQuestionCount() + delta.coerceAtLeast(0)
+        prefs.edit().putInt("global_question_count", next).apply()
+        return next
     }
 
     fun getTotalSpeakingSeconds(): Int = prefs.getInt("total_speaking_sec", 0)
@@ -94,7 +96,7 @@ class AppStorage(context: Context) {
                                 german = de,
                                 english = o.optString("english", ""),
                                 independentUses = o.optInt("independentUses", 0).coerceAtLeast(0),
-                                thirdUseAtWordCount = o.optInt("thirdUseAtWordCount", 0).coerceAtLeast(0),
+                                secondUseAtQuestion = o.optInt("secondUseAtQuestion", 0).coerceAtLeast(0),
                                 box = o.optInt("box", 1).coerceIn(1, 5),
                                 nextDueMs = o.optLong("nextDueMs", 0L)
                             )
@@ -115,7 +117,7 @@ class AppStorage(context: Context) {
                     put("german", p.german)
                     put("english", p.english)
                     put("independentUses", p.independentUses)
-                    put("thirdUseAtWordCount", p.thirdUseAtWordCount)
+                    put("secondUseAtQuestion", p.secondUseAtQuestion)
                     put("box", p.box)
                     put("nextDueMs", p.nextDueMs)
                 }
@@ -126,19 +128,19 @@ class AppStorage(context: Context) {
 
     /**
      * Rule:
-     * - Initial shuffled practice caps at 3 independent uses max (0 -> 1 -> 2 -> 3).
-     * - When a word hits 3, stamp `thirdUseAtWordCount = globalWordCount` and pause it.
-     * - Only after 15 NEW words have been added (`globalWordCount - thirdUseAtWordCount >= 15`)
-     *   can passing the 4th delayed test promote it to 4 (Confirmed Mastered).
+     * - Initial shuffled practice caps at 2 independent uses max (0 -> 1 -> 2).
+     * - When a word hits 2, stamp `secondUseAtQuestion = currentQuestionCount` and pause it.
+     * - After 15 spoken questions (`currentQuestionCount - secondUseAtQuestion >= 15`),
+     *   passing the 3rd delayed test promotes it to 3 (Confirmed Mastered).
      */
     fun applyWordMasteryUpdate(
         wordUpdates: List<WordMasteryUpdate>,
         passedDue: List<String>,
-        missedDue: List<String>
-    ): Pair<List<SrsPhrase>, Int> {
+        missedDue: List<String>,
+        currentQuestionCount: Int
+    ): List<SrsPhrase> {
         val now = System.currentTimeMillis()
         val list = loadSrsPhrases().toMutableList()
-        var wordCounter = maxOf(getGlobalWordCount(), list.size)
 
         // 1. Update spaced-repetition intervals for already-mastered words
         for (i in list.indices) {
@@ -146,7 +148,7 @@ class AppStorage(context: Context) {
             val wasMissed = missedDue.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
             val wasPassed = passedDue.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
             list[i] = when {
-                wasMissed -> p.copy(independentUses = 2, thirdUseAtWordCount = 0, box = 1, nextDueMs = now)
+                wasMissed -> p.copy(independentUses = 1, secondUseAtQuestion = 0, box = 1, nextDueMs = now)
                 wasPassed -> {
                     val nextBox = (p.box + 1).coerceAtMost(5)
                     val days = when (nextBox) {
@@ -156,17 +158,17 @@ class AppStorage(context: Context) {
                         4 -> 14L
                         else -> 30L
                     }
-                    p.copy(independentUses = maxOf(p.independentUses, 4), box = nextBox, nextDueMs = now + days * dayMs)
+                    p.copy(independentUses = maxOf(p.independentUses, 3), box = nextBox, nextDueMs = now + days * dayMs)
                 }
                 else -> p
             }
         }
 
-        // 2. Apply 3-max short-term + 15-word delayed 4th-test progression
+        // 2. Apply 2-max short-term + 15-question delayed 3rd-test progression
         for (u in wordUpdates) {
             val cleanDe = u.german.trim()
             if (cleanDe.isEmpty()) continue
-            val added = u.independentUsesAdded.coerceIn(0, 3)
+            val added = u.independentUsesAdded.coerceIn(0, 2)
             val idx = list.indexOfFirst { it.german.equals(cleanDe, ignoreCase = true) }
 
             if (idx >= 0) {
@@ -176,64 +178,60 @@ class AppStorage(context: Context) {
                         val nextUses = if (u.neededHelp && added == 0) {
                             existing.independentUses
                         } else {
-                            (existing.independentUses + added).coerceAtMost(3)
+                            (existing.independentUses + added).coerceAtMost(2)
                         }
-                        val stamp = if (nextUses == 3) wordCounter else existing.thirdUseAtWordCount
+                        val stamp = if (nextUses == 2) currentQuestionCount else existing.secondUseAtQuestion
                         list[idx] = existing.copy(
                             english = u.english.ifBlank { existing.english },
                             independentUses = nextUses,
-                            thirdUseAtWordCount = stamp
+                            secondUseAtQuestion = stamp
                         )
                     }
-                    existing.isReadyForFourthTest(wordCounter) -> {
+                    existing.isReadyForThirdTest(currentQuestionCount) -> {
                         if (added > 0 && !u.neededHelp) {
-                            // Passed delayed 4th recall after 15+ new words -> Confirmed Mastered!
+                            // Passed delayed 3rd recall after 15+ questions -> Confirmed Mastered
                             list[idx] = existing.copy(
                                 english = u.english.ifBlank { existing.english },
-                                independentUses = 4,
+                                independentUses = 3,
                                 box = 2,
                                 nextDueMs = now + 7L * dayMs
                             )
                         } else if (u.neededHelp) {
-                            // Forgot on 4th test -> back to 2/3 for 1 clean reinforcement
+                            // Forgot on 3rd test -> back to 1/2 for 1 clean reinforcement
                             list[idx] = existing.copy(
                                 english = u.english.ifBlank { existing.english },
-                                independentUses = 2,
-                                thirdUseAtWordCount = 0
+                                independentUses = 1,
+                                secondUseAtQuestion = 0
                             )
                         }
                     }
-                    existing.isWaitingForFourthTest(wordCounter) -> {
-                        // Still waiting for 15 new words to pass; if they forgot it, send back to 2/3
+                    existing.isWaitingForThirdTest(currentQuestionCount) -> {
                         if (u.neededHelp) {
                             list[idx] = existing.copy(
-                                independentUses = 2,
-                                thirdUseAtWordCount = 0
+                                independentUses = 1,
+                                secondUseAtQuestion = 0
                             )
                         }
                     }
                     else -> {
-                        // Already mastered (4/4); drop back to 2/3 only if they needed help
                         if (u.neededHelp) {
                             list[idx] = existing.copy(
-                                independentUses = 2,
-                                thirdUseAtWordCount = 0,
+                                independentUses = 1,
+                                secondUseAtQuestion = 0,
                                 box = 1
                             )
                         }
                     }
                 }
             } else {
-                // Brand new difficult word -> increment global new-word counter
-                wordCounter++
-                val initialUses = if (u.neededHelp && added == 0) 0 else added.coerceAtMost(3)
+                val initialUses = if (u.neededHelp && added == 0) 0 else added.coerceAtMost(2)
                 list.add(
                     0,
                     SrsPhrase(
                         german = cleanDe,
                         english = u.english.trim(),
                         independentUses = initialUses,
-                        thirdUseAtWordCount = if (initialUses == 3) wordCounter else 0,
+                        secondUseAtQuestion = if (initialUses == 2) currentQuestionCount else 0,
                         box = 1,
                         nextDueMs = now
                     )
@@ -241,21 +239,20 @@ class AppStorage(context: Context) {
             }
         }
 
-        // Order: Ready for 4th test -> Actively learning (0-2/3) -> Parked waiting for 15 words -> Mastered (4/4)
+        // Order: Ready for 3rd test -> Actively learning (0-1/2) -> Waiting for 15 questions -> Mastered (3/3)
         val sorted = list.sortedWith(
             compareBy<SrsPhrase> {
                 when {
-                    it.isReadyForFourthTest(wordCounter) -> 0
+                    it.isReadyForThirdTest(currentQuestionCount) -> 0
                     it.isShortTermActive -> 1
-                    it.isWaitingForFourthTest(wordCounter) -> 2
+                    it.isWaitingForThirdTest(currentQuestionCount) -> 2
                     else -> 3
                 }
             }.thenBy { it.independentUses }
         )
 
-        saveGlobalWordCount(wordCounter)
         saveSrsPhrases(sorted)
-        return sorted to wordCounter
+        return sorted
     }
 
     fun loadCheckpoint(): SessionCheckpoint? {
@@ -322,7 +319,7 @@ class AppStorage(context: Context) {
         prefs.edit()
             .remove("unit_runs")
             .remove("srs_phrases")
-            .remove("global_word_count")
+            .remove("global_question_count")
             .remove("total_speaking_sec")
             .remove("session_checkpoint")
             .apply()
