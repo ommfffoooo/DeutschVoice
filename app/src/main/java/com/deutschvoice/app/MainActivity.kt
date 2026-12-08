@@ -1,8 +1,11 @@
 package com.deutschvoice.app
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -10,14 +13,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,7 +30,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -64,8 +68,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -75,6 +84,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
     private lateinit var storage: AppStorage
@@ -130,6 +142,23 @@ private val AccentGreen = Color(0xFF30D158)
 private val AccentRed = Color(0xFFFF375F)
 private val WarmAmber = Color(0xFFFED7AA)
 
+private fun loadTutorAvatar(context: Context): ImageBitmap? {
+    val resId = context.resources.getIdentifier("tutor_avatar", "drawable", context.packageName)
+    if (resId == 0) return null
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeResource(context.resources, resId, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > 512 || bounds.outHeight / sample > 512) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeResource(context.resources, resId, opts)?.asImageBitmap()
+    } catch (_: Exception) {
+        null
+    }
+}
+
 @Composable
 fun DeutschLiveVoiceScreen(
     storage: AppStorage,
@@ -139,6 +168,7 @@ fun DeutschLiveVoiceScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val avatarBitmap = remember(context) { loadTutorAvatar(context) }
 
     var apiKey by remember { mutableStateOf(storage.getApiKey()) }
     var keyDraft by remember { mutableStateOf(apiKey) }
@@ -158,8 +188,9 @@ fun DeutschLiveVoiceScreen(
     var isMuted by remember { mutableStateOf(false) }
     var micLevel by remember { mutableFloatStateOf(0f) }
     var aiLevel by remember { mutableFloatStateOf(0f) }
+    var audioRouteLabel by remember { mutableStateOf("") }
     var activeModelLabel by remember { mutableStateOf("") }
-    var statusText by remember { mutableStateOf("Tap the orb to start") }
+    var statusText by remember { mutableStateOf("Tap to speak") }
     var errorBanner by remember { mutableStateOf("") }
 
     var liveCaption by remember { mutableStateOf("") }
@@ -199,11 +230,12 @@ fun DeutschLiveVoiceScreen(
         isMuted = false
         micLevel = 0f
         aiLevel = 0f
+        audioRouteLabel = ""
         sessionSeconds = 0
         spokenTurns = 0
         sessionTranscript.clear()
         liveUserCaption = ""
-        statusText = "Tap the orb to start"
+        statusText = "Tap to speak"
 
         if (saveInBackground && elapsed >= 12) {
             totalSpeakingSec = storage.addSpeakingSeconds(elapsed)
@@ -272,6 +304,9 @@ fun DeutschLiveVoiceScreen(
                                         else -> "Listening..."
                                     }
                                 }
+                            },
+                            onRouteChanged = { route ->
+                                scope.launch { audioRouteLabel = route }
                             }
                         )
                         if (audioOk) {
@@ -344,23 +379,46 @@ fun DeutschLiveVoiceScreen(
         )
     }
 
-    val micPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) startLiveSession() else errorBanner = "Microphone permission is required."
+    val neededPermissions = remember {
+        buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }.toTypedArray()
+    }
+
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
+            startLiveSession()
+        } else {
+            errorBanner = "Microphone permission is required."
+        }
     }
 
     fun onOrbTapped() {
         when (orbState) {
             VoiceOrbState.IDLE -> {
-                val granted = ContextCompat.checkSelfPermission(
+                val micOk = ContextCompat.checkSelfPermission(
                     context,
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
-                if (granted) startLiveSession() else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                val btOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.BLUETOOTH_CONNECT
+                    ) == PackageManager.PERMISSION_GRANTED
+                if (micOk && btOk) {
+                    startLiveSession()
+                } else {
+                    permLauncher.launch(neededPermissions)
+                }
             }
             VoiceOrbState.SPEAKING -> {
-                // Tap orb while AI speaks to interrupt immediately and talk
                 audioEngine.interruptPlayback()
                 if (isMuted) {
                     isMuted = false
@@ -413,7 +471,6 @@ fun DeutschLiveVoiceScreen(
             )
         }
 
-        // Main ChatGPT-Voice / Gemini-Live Minimal Layout
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -434,7 +491,18 @@ fun DeutschLiveVoiceScreen(
                     onClick = { showProgressSheet = true }
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (audioRouteLabel.isNotBlank()) {
+                        GlassPill(
+                            label = if (audioRouteLabel.startsWith("BT") || audioRouteLabel == "Bluetooth") {
+                                "🎧 $audioRouteLabel"
+                            } else {
+                                "🔊 $audioRouteLabel"
+                            },
+                            active = audioRouteLabel.startsWith("BT") || audioRouteLabel == "Bluetooth",
+                            onClick = {}
+                        )
+                    }
                     GlassPill(
                         label = if (showCaptions) "CC" else "CC Off",
                         active = showCaptions,
@@ -451,7 +519,7 @@ fun DeutschLiveVoiceScreen(
                 }
             }
 
-            // Center Voice Orb + Status + Live Captions
+            // Center Fluid Liquid-Wave Orb + Status + Live Captions
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -463,10 +531,11 @@ fun DeutschLiveVoiceScreen(
                     state = orbState,
                     micLevel = micLevel,
                     aiLevel = aiLevel,
+                    avatarBitmap = avatarBitmap,
                     onClick = { onOrbTapped() }
                 )
 
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(18.dp))
 
                 Text(
                     statusText,
@@ -504,7 +573,7 @@ fun DeutschLiveVoiceScreen(
 
                 // Live Translucent Subtitles
                 if (showCaptions && (liveCaption.isNotBlank() || liveUserCaption.isNotBlank())) {
-                    Spacer(Modifier.height(24.dp))
+                    Spacer(Modifier.height(22.dp))
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -535,7 +604,7 @@ fun DeutschLiveVoiceScreen(
                 }
             }
 
-            // Bottom ChatGPT-Voice Style Controls
+            // Bottom Controls
             if (orbState == VoiceOrbState.IDLE) {
                 Text(
                     "Zero → B1 German runs automatically in the background",
@@ -584,7 +653,7 @@ fun DeutschLiveVoiceScreen(
             }
         }
 
-        // Optional Glass Overlay: API Key Setup
+        // Glass Overlay: API Key Setup
         if (showKeySheet) {
             GlassOverlaySheet(onDismiss = { if (apiKey.isNotBlank()) showKeySheet = false }) {
                 Text(
@@ -642,7 +711,7 @@ fun DeutschLiveVoiceScreen(
             }
         }
 
-        // Optional Glass Overlay: Silent Background Zero -> B1 Progress & SRS Memory
+        // Glass Overlay: Background Zero -> B1 Progress & SRS Memory
         if (showProgressSheet) {
             val masteredUnits = BackgroundCurriculum.units.count { (unitRuns[it.id] ?: 0) >= 3 }
             val dueCount = srsPhrases.count { it.isDue() }
@@ -750,41 +819,95 @@ private fun FluidVoiceOrb(
     state: VoiceOrbState,
     micLevel: Float,
     aiLevel: Float,
+    avatarBitmap: ImageBitmap?,
     onClick: () -> Unit
 ) {
-    val infinite = rememberInfiniteTransition(label = "orbPulse")
-    val breathe by infinite.animateFloat(
-        initialValue = 0.94f,
-        targetValue = 1.06f,
+    val infinite = rememberInfiniteTransition(label = "liquidOrb")
+    val phase1 by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(1700, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
+            animation = tween(3600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
         ),
-        label = "breathe"
+        label = "p1"
+    )
+    val phase2 by infinite.animateFloat(
+        initialValue = (2.0 * PI).toFloat(),
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(5400, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "p2"
+    )
+    val rippleCycle by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ripple"
     )
 
-    val liveEnergy = when (state) {
-        VoiceOrbState.SPEAKING -> aiLevel
-        VoiceOrbState.LISTENING -> micLevel
-        else -> 0f
+    val targetEnergy = when (state) {
+        VoiceOrbState.SPEAKING -> (0.28f + aiLevel * 0.95f).coerceIn(0f, 1.25f)
+        VoiceOrbState.LISTENING -> (0.14f + micLevel * 1.05f).coerceIn(0f, 1.25f)
+        VoiceOrbState.CONNECTING -> 0.35f
+        VoiceOrbState.IDLE -> 0.08f
+        VoiceOrbState.MUTED -> 0.02f
     }
+
     val smoothEnergy by animateFloatAsState(
-        targetValue = liveEnergy,
-        animationSpec = tween(75),
-        label = "energySmooth"
+        targetValue = targetEnergy,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = 240f),
+        label = "springEnergy"
     )
 
-    val glowTint = when (state) {
-        VoiceOrbState.SPEAKING -> Color(0xFFFFFFFF)
+    val primaryTint = when (state) {
+        VoiceOrbState.SPEAKING -> Color(0xFFE0F2FE)
         VoiceOrbState.LISTENING -> Color(0xFF86EFAC)
         VoiceOrbState.CONNECTING -> Color(0xFFD4D4D8)
         VoiceOrbState.MUTED -> Color(0xFF71717A)
         VoiceOrbState.IDLE -> Color(0xFFE4E4E7)
     }
+    val secondaryTint = when (state) {
+        VoiceOrbState.SPEAKING -> Color(0xFF93C5FD)
+        VoiceOrbState.LISTENING -> Color(0xFF34D399)
+        VoiceOrbState.CONNECTING -> Color(0xFFA1A1AA)
+        VoiceOrbState.MUTED -> Color(0xFF52525B)
+        VoiceOrbState.IDLE -> Color(0xFFA1A1AA)
+    }
+
+    fun buildLiquidBlobPath(
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        amp1: Float,
+        amp2: Float,
+        f1: Int,
+        f2: Int,
+        p1: Float,
+        p2: Float
+    ): Path {
+        val steps = 60
+        val path = Path()
+        for (i in 0..steps) {
+            val angle = (2.0 * PI * i / steps).toFloat()
+            val wobble = amp1 * sin(f1 * angle + p1) + amp2 * cos(f2 * angle + p2)
+            val r = baseRadius + wobble
+            val x = cx + r * cos(angle)
+            val y = cy + r * sin(angle)
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        path.close()
+        return path
+    }
 
     Box(
         modifier = Modifier
-            .size(230.dp)
+            .size(270.dp)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -792,67 +915,144 @@ private fun FluidVoiceOrb(
             ),
         contentAlignment = Alignment.Center
     ) {
+        // Organic morphing liquid-wave halo behind the sphere
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val baseR = size.minDimension * 0.30f
-            val scale = when (state) {
-                VoiceOrbState.IDLE, VoiceOrbState.CONNECTING -> breathe
-                VoiceOrbState.SPEAKING, VoiceOrbState.LISTENING -> 1f + smoothEnergy * 0.40f
-                VoiceOrbState.MUTED -> 0.95f
-            }
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val coreR = size.minDimension * 0.285f
 
-            // Outer ambient halo
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(glowTint.copy(alpha = 0.34f), Color.Transparent),
-                    center = center,
-                    radius = baseR * 1.95f * scale
-                ),
-                radius = baseR * 1.95f * scale,
-                center = center
-            )
-
-            // Outer translucent glass ripple
-            drawCircle(
-                color = glowTint.copy(alpha = 0.24f),
-                radius = baseR * 1.34f * scale,
-                center = center,
-                style = Stroke(width = 1.8.dp.toPx())
-            )
-
-            // Core liquid-glass sphere (dark space-grey with silver specular highlight)
-            val coreR = baseR * scale.coerceAtMost(1.22f)
+            // Soft atmospheric aura
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        Color(0xFF52525B),
-                        Color(0xFF27272A),
-                        Color(0xFF0E0E11)
+                        primaryTint.copy(alpha = 0.24f + smoothEnergy * 0.18f),
+                        secondaryTint.copy(alpha = 0.10f),
+                        Color.Transparent
                     ),
-                    center = Offset(center.x - coreR * 0.22f, center.y - coreR * 0.28f),
-                    radius = coreR * 1.35f
+                    center = Offset(cx, cy),
+                    radius = coreR * (1.75f + smoothEnergy * 0.35f)
                 ),
-                radius = coreR,
-                center = center
+                radius = coreR * (1.75f + smoothEnergy * 0.35f),
+                center = Offset(cx, cy)
             )
 
-            // Crisp specular top rim
-            drawCircle(
-                color = glowTint.copy(alpha = 0.78f),
-                radius = coreR,
-                center = center,
-                style = Stroke(width = 2.dp.toPx())
+            // Expanding sonar pulse during active voice
+            if (state == VoiceOrbState.SPEAKING || state == VoiceOrbState.LISTENING || state == VoiceOrbState.CONNECTING) {
+                val pulseR = coreR * (1.05f + rippleCycle * (0.62f + smoothEnergy * 0.2f))
+                val pulseAlpha = ((1f - rippleCycle) * (0.28f + smoothEnergy * 0.2f)).coerceIn(0f, 0.5f)
+                drawCircle(
+                    color = primaryTint.copy(alpha = pulseAlpha),
+                    radius = pulseR,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 1.6.dp.toPx())
+                )
+            }
+
+            // Liquid Blob Layer 1 (outer flowing wave)
+            val wave1 = buildLiquidBlobPath(
+                cx = cx,
+                cy = cy,
+                baseRadius = coreR * (1.13f + smoothEnergy * 0.18f),
+                amp1 = (4f + smoothEnergy * 18f).dp.toPx(),
+                amp2 = (3f + smoothEnergy * 11f).dp.toPx(),
+                f1 = 3,
+                f2 = 5,
+                p1 = phase1,
+                p2 = phase2
+            )
+            drawPath(
+                path = wave1,
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        secondaryTint.copy(alpha = 0.28f),
+                        primaryTint.copy(alpha = 0.08f)
+                    ),
+                    center = Offset(cx, cy),
+                    radius = coreR * 1.55f
+                )
+            )
+            drawPath(
+                path = wave1,
+                color = primaryTint.copy(alpha = 0.26f),
+                style = Stroke(width = 1.2.dp.toPx())
+            )
+
+            // Liquid Blob Layer 2 (counter-rotating inner wave)
+            val wave2 = buildLiquidBlobPath(
+                cx = cx,
+                cy = cy,
+                baseRadius = coreR * (1.07f + smoothEnergy * 0.13f),
+                amp1 = (3f + smoothEnergy * 14f).dp.toPx(),
+                amp2 = (2.5f + smoothEnergy * 9f).dp.toPx(),
+                f1 = 4,
+                f2 = 2,
+                p1 = phase2 * 1.3f,
+                p2 = phase1
+            )
+            drawPath(
+                path = wave2,
+                color = primaryTint.copy(alpha = 0.22f)
+            )
+            drawPath(
+                path = wave2,
+                color = primaryTint.copy(alpha = 0.45f),
+                style = Stroke(width = 1.5.dp.toPx())
             )
         }
 
-        if (state == VoiceOrbState.IDLE) {
-            Text(
-                "Tap",
-                color = Color(0xCCFFFFFF),
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                letterSpacing = 0.5.sp
-            )
+        // Center Glass Sphere (Displays your tutor_avatar photo if uploaded)
+        val sphereScale = 1f + smoothEnergy * 0.07f
+        Box(
+            modifier = Modifier
+                .size(152.dp)
+                .graphicsLayer {
+                    scaleX = sphereScale
+                    scaleY = sphereScale
+                }
+                .clip(CircleShape)
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(Color(0xFF3F3F46), Color(0xFF1C1C21), Color(0xFF0A0A0D))
+                    )
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (avatarBitmap != null) {
+                Image(
+                    bitmap = avatarBitmap,
+                    contentDescription = "Voice Tutor Avatar",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (state == VoiceOrbState.IDLE) {
+                Text(
+                    "Tap",
+                    color = Color(0xCCFFFFFF),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
+            // Curved iPhone liquid-glass specular sheen + glowing border ring
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val r = size.minDimension / 2f
+                drawCircle(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0x40FFFFFF),
+                            Color(0x08FFFFFF),
+                            Color.Transparent,
+                            Color(0x38000000)
+                        )
+                    ),
+                    radius = r
+                )
+                drawCircle(
+                    color = primaryTint.copy(alpha = 0.72f),
+                    radius = r - 1.dp.toPx(),
+                    style = Stroke(width = 2.dp.toPx())
+                )
+            }
         }
     }
 }
@@ -899,7 +1099,7 @@ private fun GlassPill(
             .background(if (active) Color(0x33FFFFFF) else Color(0x18FFFFFF))
             .border(1.dp, if (active) GlassBorderStrong else GlassBorder, CircleShape)
             .clickable { onClick() }
-            .padding(horizontal = 13.dp, vertical = 7.dp)
+            .padding(horizontal = 12.dp, vertical = 7.dp)
     ) {
         Text(label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     }
