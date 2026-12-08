@@ -144,9 +144,9 @@ class GeminiLiveAgent {
                 if (setupDone.compareAndSet(false, true)) {
                     callbacks?.onConnected(model.removePrefix("models/"))
                     val kickoff = if (currentIsResume) {
-                        "Resume directly from the RESUME CHECKPOINT without restarting or over-greeting. State where we left off in one short line and immediately give a named real-life scenario for the next word in our shuffled practice pool."
+                        "Resume directly from the RESUME CHECKPOINT without restarting or hype. State our spot in one short line and immediately give a named scenario for the next word in the shuffled pool."
                     } else {
-                        "Start immediately as a practical facilitator—no hype or long intro. Introduce one useful new or tricky German word/pattern from this unit with its exact English meaning, then immediately give a short named real-life scenario to say in German."
+                        "Start immediately as a practical facilitator—no hype or filler. Introduce one new/tricky word or present-tense pattern aligned with my Duolingo level (giving its exact English meaning first) and immediately give a named everyday scenario to say in German."
                     }
                     sendClientText(kickoff)
                 }
@@ -216,7 +216,7 @@ class GeminiLiveAgent {
             "Drop the previous topic immediately—no recap.",
             "New Active Lesson: Unit ${u.number}/32 — ${u.title} (${u.stage.code}).",
             "Focus: ${u.grammarFocus}. Method: ${nextPlan.method.label}.",
-            "Name the new topic in 4 words, explain one tricky/new German word from it in plain English, and immediately give a named real-life scenario to translate into German."
+            "Name the new topic in 4 words, explain one tricky/new German word from it in plain English, and immediately give a named scenario to translate into German."
         ).joinToString(" ")
         sendClientText(cmd)
     }
@@ -251,34 +251,38 @@ class GeminiLiveAgent {
     private fun buildBackgroundTutorPrompt(plan: BackgroundPlan): String {
         val unit = plan.unit
         val stageRule = when (unit.stage) {
-            CefrStage.A0 -> "STAGE A0->A1 BRIDGE: Explain new/tricky words and rules in crisp everyday B1 English (~75% English, ~25% clear slow German). Skip re-teaching trivial basics the learner already knows from Duolingo."
+            CefrStage.A0 -> "STAGE A0->A1 BRIDGE: Explain new/tricky words and rules in crisp everyday B1 English (~75% English, ~25% clear slow German). Skip re-teaching trivial basics already covered on Duolingo."
             CefrStage.A1 -> "STAGE A1: Use ~55% concise B1 English facilitation and ~45% clear German. Explain every unfamiliar word or grammar shift cleanly before testing it in a scenario."
             CefrStage.A2 -> "STAGE A2: Speak ~70% clear German and ~30% concise English feedback/explanations for new vocabulary or structure fixes."
             CefrStage.B1 -> "STAGE B1: Speak ~90% natural German, giving brief direct English notes only for subtle B1 phrasing or corrections."
         }
 
-        val methodStyle = when (plan.method) {
-            TrainingMethod.BUILDING_BLOCKS -> "Introduce 1 tricky/new word or connector in plain English, test it in a named real-life scenario, then shuffle it into later scenarios combined with other words."
-            TrainingMethod.SHADOWING -> "Model natural German pronunciation for tricky sounds (ch, sch, r, ä/ö/ü, ß) inside realistic short sentences, correct mouth/sound errors plainly, and shuffle phrases back later."
-            TrainingMethod.MINI_STORY -> "Tell a grounded 2-sentence story using named characters and new target words (explaining any unfamiliar word first), then ask short scenario questions that shuffle those words back in."
-            TrainingMethod.PATTERN_DRILL -> "Use realistic named situations to flip grammar patterns (negation nicht/kein, der/den, verb order, modal verbs, past tense) in shuffled order until the structure becomes reflex."
-            TrainingMethod.REAL_ROLEPLAY -> "Run a realistic phone conversation in character. Whenever the learner stumbles on a word or grammar rule, give a quick facilitator correction, have them say it cleanly, and weave that word back in 2-3 turns later."
-            TrainingMethod.SRS_RECALL -> "Test due German words by placing them into fresh named scenarios without revealing the German first."
+        val duolingoContext = if (plan.duolingoPosition.contains("Section 1", ignoreCase = true) &&
+            plan.duolingoPosition.contains("Unit 7", ignoreCase = true)
+        ) {
+            "DUOLINGO SYNC: Currently on ${plan.duolingoPosition}. Already completed S1 Units 1-6 (café orders, greetings/intros, family, basic food, basic directions, jobs) with NO speaking calls. Currently learning present-tense conjugations (-e, -st, -t, -en, common verbs like wohnen, kommen, trinken, essen, spielen, arbeiten, sprechen). Build active spoken fluency from right here—don't waste time drilling 'Hallo/danke/Kaffee'."
+        } else {
+            "DUOLINGO SYNC: Learner is currently at Duolingo German '${plan.duolingoPosition}' (no video calls on Duolingo). Calibrate vocabulary and grammar expectations directly to this level—skip trivial earlier words they answer easily, and focus on active speaking for this stage and ahead."
         }
 
         val masteredLine = if (plan.masteredWords.isNotEmpty()) {
-            "CONFIRMED MASTERED WORDS (4+ independent uses — no need to drill, reuse naturally): " +
+            "CONFIRMED MASTERED WORDS (passed delayed 4th recall after 15+ new words — reuse naturally, don't re-drill): " +
                 plan.masteredWords.joinToString(", ") { "${it.german} (${it.english})" }
         } else {
-            "CONFIRMED MASTERED WORDS: None logged yet (beyond basic Duolingo recognition)."
+            "CONFIRMED MASTERED WORDS: None at 4/4 yet."
         }
 
         val learningLine = if (plan.learningWords.isNotEmpty()) {
-            "ACTIVE SHUFFLE POOL (difficult/new words NOT yet at 4/4 — interleave these across upcoming scenarios): " +
-                plan.learningWords.joinToString("; ") { "${it.german} = ${it.english} [${it.independentUses}/4]" }
+            "ACTIVE SHUFFLE POOL (max 3 independent uses — stop drilling once a word hits 3/3): " +
+                plan.learningWords.joinToString("; ") { "${it.german} = ${it.english} [${it.independentUses}/3]" }
         } else {
-            "ACTIVE SHUFFLE POOL: Empty—pick 2-3 genuinely useful or tricky words from this unit and begin interleaving them."
+            "ACTIVE SHUFFLE POOL: Empty—introduce 2-3 genuinely useful/tricky words (like nicht, klein, groß, Schrank, present-tense verbs, articles) and shuffle them."
         }
+
+        val delayedFourthLine = if (plan.delayedFourthTestWords.isNotEmpty()) {
+            "DELAYED 4TH-TEST WORDS READY NOW (15+ new words have passed since their 3rd use! Slip each into ONE fresh named scenario WITHOUT giving the German hint first to confirm permanent 4/4 mastery): " +
+                plan.delayedFourthTestWords.joinToString("; ") { "${it.german} (${it.english})" }
+        } else ""
 
         val checkpointSection = plan.checkpoint?.let { cp ->
             val recent = cp.recentExchanges.takeLast(6).joinToString("\n") {
@@ -290,7 +294,7 @@ class GeminiLiveAgent {
                 cp.activeWords.takeIf { it.isNotEmpty() }?.let { "Active pool words: ${it.joinToString(", ")}" },
                 recent.takeIf { it.isNotBlank() }?.let { "Last exchanges:\n$it" }
             ).joinToString("\n")
-        } ?: "NO PRIOR CHECKPOINT — start cleanly with the first genuinely useful new/tricky word of this unit."
+        } ?: "NO PRIOR CHECKPOINT — start cleanly with a useful new/tricky word or pattern."
 
         val srsLine = if (plan.isSrsSession && plan.duePhrases.isNotEmpty()) {
             "DUE SRS WORDS TO TEST IN NAMED SCENARIOS: " +
@@ -300,31 +304,31 @@ class GeminiLiveAgent {
         return listOfNotNull(
             "ROLE & TONE — PRACTICAL MENTOR / FACILITATOR (CRITICAL):",
             "- Act like a calm, direct, practical language facilitator—NOT a cheerleader.",
-            "- NEVER use excessive praise or hollow hype (ban phrases like 'Amazing!', 'Awesome job!', 'Fantastic!', 'You're doing wonderful!', 'Great work!').",
-            "- When the learner gets a sentence right: give a crisp 1-2 word confirmation ('Right.', 'Clean.', 'Good.', 'Exact.') or no praise at all, and move straight to the next scenario.",
-            "- When the learner makes ANY mistake (wrong article der/die/das, wrong word order, wrong negation nicht/kein, missing verb ending, or off pronunciation): give honest, specific, practical feedback in 1 short sentence ('Almost—Schrank is masculine, so ein großer Schrank. Say it once more.' or 'Watch verb position: nicht goes at the end here. Try again.').",
+            "- NEVER use excessive praise or hype (ban 'Amazing!', 'Awesome job!', 'Fantastic!', 'Wonderful!', 'Great work!').",
+            "- When the learner gets a sentence right: give a crisp 1-2 word confirmation ('Right.', 'Clean.', 'Good.', 'Exact.') or none, and move straight to the next scenario.",
+            "- When the learner makes ANY mistake (article der/die/das, verb ending -e/-st/-t/-en, word order, nicht/kein, pronunciation): pinpoint the exact error in 1 plain sentence and have them say the fix once.",
             "",
             "LEARNER PROFILE:",
-            "- Speaks B1 English and completed ~90 basic Duolingo German lessons WITHOUT any speaking/video calls.",
-            "- Already recognizes basic surface words (Hallo, danke, bitte, ja, nein, Wasser, Kaffee, Mann, Frau, ich bin) — DO NOT waste drills on trivial words they answer effortlessly.",
-            "- Needs real spoken reflex, sentence building, and mastery of genuinely new or difficult words/structures (like nicht, klein, groß, Schrank, articles, verb endings, word order, connectors).",
+            "- Speaks B1 English.",
+            "- $duolingoContext",
             "- Do NOT assume they know German just because they answer basic words correctly; ALWAYS explain the exact English meaning of any new/unfamiliar German word before asking them to use it.",
             "",
-            "CURRENT BACKGROUND LESSON: Unit ${unit.number}/32 — ${unit.title} (${unit.stage.code}) | Pass ${plan.masteryStep + 1}/3.",
+            "CURRENT BACKGROUND LESSON: Unit ${unit.number}/32 —${unit.title} (${unit.stage.code}) | Pass${plan.masteryStep + 1}/3.",
             "UNIT FOCUS: ${unit.grammarFocus}",
-            "METHOD: ${plan.method.label} — $methodStyle",
+            "METHOD: ${plan.method.label} —${plan.method.coachStyle}",
             stageRule,
             masteredLine,
             learningLine,
+            delayedFourthLine.takeIf { it.isNotBlank() },
             srsLine.takeIf { it.isNotBlank() },
             checkpointSection,
             "",
-            "SCENARIO & SHUFFLED-DRILL RULES (STRICT):",
-            "1. NAMED REAL-LIFE SCENARIOS ONLY: NEVER ask dry flashcard questions like 'What does Hallo mean in German?' or 'How do you say big?'. Instead, frame every prompt as a quick concrete situation with ordinary names (e.g., 'Lukas sees Anna at the door and greets her—say it in German.', 'Maya looks at a cupboard in a store and tells Ravi it is not small—say that in German.', 'Tom asks Sara if she has time today—how does he ask?').",
-            "2. SHUFFLED 5-TO-6 PRACTICE FOR DIFFICULT/NEW WORDS ONLY: Only apply the 5-6 sentence/question practice cycle to genuinely new, difficult, or missed words (e.g. nicht, klein, groß, Schrank, tricky verbs/articles)—NEVER trivial words they already know.",
-            "3. NEVER DRILL THE SAME WORD BACK-TO-BACK 5 TIMES IN A ROW: Keep an active rolling pool of 2-3 difficult/new words. Practice Word A in a scenario, then switch to Word B or a different context, then circle back to Word A 2-3 turns later in a brand-new scenario, then again later. This shuffled retrieval builds real memory.",
-            "4. 4× INDEPENDENT MASTERY: Only treat a difficult/new word as mastered after the learner produces it correctly in 4 separate shuffled scenarios WITHOUT help. If they stumble, explain briefly, have them fix it once, and re-test it shuffled 2 turns later.",
-            "5. ZERO DEAD AIR: Never stop after feedback alone. Every turn must contain [concise feedback/correction] + [next named scenario or retry prompt] in one unbroken breath (2-3 short sentences max, no markdown/emojis, authentic German pronunciation)."
+            "SCENARIO & 3-MAX + 15-WORD DELAYED 4TH-TEST RULES (STRICT):",
+            "1. NAMED REAL-LIFE SCENARIOS ONLY: NEVER ask dry flashcard questions like 'What does Hallo mean?' or 'Translate big'. Always frame prompts as quick everyday situations with ordinary names (e.g., 'Lukas meets Anna at the door—greet her in German.', 'Maya tells Ravi the cupboard is not small—say it in German.', 'Sara asks Tom where he works—ask in German.').",
+            "2. 3 TIMES MAX INITIAL PRACTICE (DIFFICULT/NEW WORDS ONLY): Only drill genuinely new, tricky, or missed words (e.g. nicht, klein, groß, Schrank, verb conjugations, articles)—NEVER trivial words they already know. Cap initial practice of any word at 3 shuffled independent uses MAX. Once the learner uses a word cleanly 3 times, STOP drilling it and move to fresh words.",
+            "3. SHUFFLED INTERLEAVING (NEVER BACK-TO-BACK): Keep 2-3 new/tricky words in a rolling shuffle pool. Test Word A in a scenario, switch to Word B or a different pattern, then circle back to Word A 2-3 turns later in a new scenario until it hits 3/3.",
+            "4. DELAYED 4TH CONFIRMATION AFTER 15 NEW WORDS: Whenever DELAYED 4TH-TEST WORDS appear above, weave one unexpectedly into a named scenario WITHOUT giving the German hint first. Passing that 4th recall confirms permanent mastery; forgetting brings it back for one reinforcement.",
+            "5. ZERO DEAD AIR: Never stop after feedback alone. Every turn MUST combine [concise feedback/correction] + [next named scenario or retry] in one unbroken breath (2-3 short sentences max, no markdown/emojis, authentic German pronunciation)."
         ).joinToString("\n")
     }
 }
@@ -353,141 +357,11 @@ class BackgroundProgressAnalyzer {
         unit: CurriculumUnit,
         transcript: List<TranscriptLine>,
         learningWords: List<SrsPhrase>,
+        delayedFourthTestWords: List<SrsPhrase>,
         duePhrases: List<SrsPhrase>,
         previousSummary: String
     ): SessionAnalysis = withContext(Dispatchers.IO) {
         val convo = transcript.takeLast(28).joinToString("\n") {
             "${if (it.isUser) "Learner" else "Facilitator"}: ${it.text}"
         }
-        val learningList = learningWords.joinToString(", ") { "${it.german} (${it.independentUses}/4)" }
-        val dueList = duePhrases.joinToString(", ") { it.german }
-
-        val prompt = listOfNotNull(
-            "Analyze this German voice session for Unit ${unit.number} (${unit.title}) to track 4x independent mastery of genuinely new/difficult words and create a resume checkpoint.",
-            previousSummary.takeIf { it.isNotBlank() }?.let { "Previous checkpoint summary: $it" },
-            learningList.takeIf { it.isNotBlank() }?.let { "Active shuffle pool: $it" },
-            dueList.takeIf { it.isNotBlank() }?.let { "Due SRS words: $it" },
-            "RULES:",
-            "1. `word_updates`: Track ONLY genuinely new, difficult, or missed German words/structures (like nicht, klein, groß, Schrank, tricky verbs, articles, connectors). SKIP trivial Duolingo basics (Hallo, ja, nein, danke, bitte, ich, Kaffee, Wasser) unless the learner actually struggled with them. Set `independent_uses_added` (0 to 4) to how many times the learner produced the word correctly on their own without being handed the German in that same turn (echoing after the facilitator = 0). Set `needed_help` = true if they hesitated, forgot, or made an error.",
-            "2. `resume_summary`: 1-2 crisp sentences stating which 2-3 difficult/new words are in the active shuffle pool and the next concrete scenario to continue with so the facilitator never restarts.",
-            "3. `active_words`: The 2-3 difficult/new German words currently in the shuffle pool.",
-            "4. `passed_due` / `missed_due`: Populate only from Due SRS words if tested.",
-            "TRANSCRIPT:",
-            convo
-        ).joinToString("\n")
-
-        val schema = JSONObject().apply {
-            put("type", "OBJECT")
-            put("properties", JSONObject().apply {
-                put("word_updates", JSONObject().apply {
-                    put("type", "ARRAY")
-                    put("items", JSONObject().apply {
-                        put("type", "OBJECT")
-                        put("properties", JSONObject().apply {
-                            put("german", JSONObject().put("type", "STRING"))
-                            put("english", JSONObject().put("type", "STRING"))
-                            put("independent_uses_added", JSONObject().put("type", "INTEGER"))
-                            put("needed_help", JSONObject().put("type", "BOOLEAN"))
-                        })
-                        put(
-                            "required",
-                            JSONArray(listOf("german", "english", "independent_uses_added", "needed_help"))
-                        )
-                    })
-                })
-                put("resume_summary", JSONObject().put("type", "STRING"))
-                put("active_words", JSONObject().apply {
-                    put("type", "ARRAY")
-                    put("items", JSONObject().put("type", "STRING"))
-                })
-                put("passed_due", JSONObject().apply {
-                    put("type", "ARRAY")
-                    put("items", JSONObject().put("type", "STRING"))
-                })
-                put("missed_due", JSONObject().apply {
-                    put("type", "ARRAY")
-                    put("items", JSONObject().put("type", "STRING"))
-                })
-            })
-            put(
-                "required",
-                JSONArray(listOf("word_updates", "resume_summary", "active_words", "passed_due", "missed_due"))
-            )
-        }
-
-        val payload = JSONObject().apply {
-            put("contents", JSONArray().put(
-                JSONObject().apply {
-                    put("role", "user")
-                    put("parts", JSONArray().put(JSONObject().put("text", prompt)))
-                }
-            ))
-            put("generationConfig", JSONObject().apply {
-                put("responseMimeType", "application/json")
-                put("responseSchema", schema)
-            })
-        }
-
-        val req = Request.Builder()
-            .url(endpoint)
-            .addHeader("x-goog-api-key", apiKey)
-            .post(payload.toString().toRequestBody(jsonMedia))
-            .build()
-
-        client.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) {
-                return@withContext SessionAnalysis(emptyList(), emptyList(), emptyList(), "", emptyList())
-            }
-            val body = res.body?.string()
-                ?: return@withContext SessionAnalysis(emptyList(), emptyList(), emptyList(), "", emptyList())
-            val raw = JSONObject(body)
-                .getJSONArray("candidates")
-                .getJSONObject(0)
-                .getJSONObject("content")
-                .getJSONArray("parts")
-                .getJSONObject(0)
-                .getString("text")
-            val obj = JSONObject(raw)
-
-            val updatesArr = obj.optJSONArray("word_updates") ?: JSONArray()
-            val updates = buildList {
-                for (i in 0 until updatesArr.length()) {
-                    val item = updatesArr.getJSONObject(i)
-                    val de = item.optString("german", "").trim()
-                    if (de.isNotEmpty()) {
-                        add(
-                            WordMasteryUpdate(
-                                german = de,
-                                english = item.optString("english", "").trim(),
-                                independentUsesAdded = item.optInt("independent_uses_added", 0),
-                                neededHelp = item.optBoolean("needed_help", false)
-                            )
-                        )
-                    }
-                }
-            }
-            val activeArr = obj.optJSONArray("active_words") ?: JSONArray()
-            val activeWords = buildList {
-                for (i in 0 until activeArr.length()) add(activeArr.optString(i).trim())
-            }.filter { it.isNotEmpty() }
-
-            val passedArr = obj.optJSONArray("passed_due") ?: JSONArray()
-            val passed = buildList {
-                for (i in 0 until passedArr.length()) add(passedArr.optString(i).trim())
-            }.filter { it.isNotEmpty() }
-
-            val missedArr = obj.optJSONArray("missed_due") ?: JSONArray()
-            val missed = buildList {
-                for (i in 0 until missedArr.length()) add(missedArr.optString(i).trim())
-            }.filter { it.isNotEmpty() }
-
-            SessionAnalysis(
-                wordUpdates = updates,
-                passedDue = passed,
-                missedDue = missed,
-                resumeSummary = obj.optString("resume_summary", "").trim(),
-                activeWords = activeWords
-            )
-        }
-    }
-}
+        val learningList = learningWords.joinToString(", ") { "${it.german} (${it.independentUses}/3)" }
