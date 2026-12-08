@@ -50,6 +50,7 @@ class AppStorage(context: Context) {
         val existing = cur[unitId] ?: 0
         cur[unitId] = maxOf(existing, 3)
         saveUnitRuns(cur)
+        clearCheckpoint()
         return cur
     }
 
@@ -72,6 +73,7 @@ class AppStorage(context: Context) {
                             SrsPhrase(
                                 german = de,
                                 english = o.optString("english", ""),
+                                independentUses = o.optInt("independentUses", 0).coerceAtLeast(0),
                                 box = o.optInt("box", 1).coerceIn(1, 5),
                                 nextDueMs = o.optLong("nextDueMs", 0L)
                             )
@@ -86,11 +88,12 @@ class AppStorage(context: Context) {
 
     private fun saveSrsPhrases(list: List<SrsPhrase>) {
         val arr = JSONArray()
-        list.take(300).forEach { p ->
+        list.take(350).forEach { p ->
             arr.put(
                 JSONObject().apply {
                     put("german", p.german)
                     put("english", p.english)
+                    put("independentUses", p.independentUses)
                     put("box", p.box)
                     put("nextDueMs", p.nextDueMs)
                 }
@@ -99,17 +102,21 @@ class AppStorage(context: Context) {
         prefs.edit().putString("srs_phrases", arr.toString()).apply()
     }
 
-    fun applyBackgroundUpdate(
-        newPhrases: List<SrsPhrase>,
-        passed: List<String>,
-        missed: List<String>
+    fun applyWordMasteryUpdate(
+        wordUpdates: List<WordMasteryUpdate>,
+        passedDue: List<String>,
+        missedDue: List<String>
     ): List<SrsPhrase> {
         val now = System.currentTimeMillis()
-        val updated = loadSrsPhrases().map { p ->
-            val wasMissed = missed.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
-            val wasPassed = passed.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
-            when {
-                wasMissed -> p.copy(box = 1, nextDueMs = now + dayMs)
+        val list = loadSrsPhrases().toMutableList()
+
+        // 1. Update spaced-repetition intervals for already-mastered words
+        for (i in list.indices) {
+            val p = list[i]
+            val wasMissed = missedDue.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
+            val wasPassed = passedDue.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
+            list[i] = when {
+                wasMissed -> p.copy(independentUses = minOf(p.independentUses, 3), box = 1, nextDueMs = now + dayMs)
                 wasPassed -> {
                     val nextBox = (p.box + 1).coerceAtMost(5)
                     val days = when (nextBox) {
@@ -119,29 +126,119 @@ class AppStorage(context: Context) {
                         4 -> 14L
                         else -> 30L
                     }
-                    p.copy(box = nextBox, nextDueMs = now + days * dayMs)
+                    p.copy(independentUses = maxOf(p.independentUses, 4), box = nextBox, nextDueMs = now + days * dayMs)
                 }
                 else -> p
             }
-        }.toMutableList()
+        }
 
-        for (np in newPhrases) {
-            val cleanDe = np.german.trim()
+        // 2. Apply 4x independent mastery progression for words practiced in this session
+        for (u in wordUpdates) {
+            val cleanDe = u.german.trim()
             if (cleanDe.isEmpty()) continue
-            if (updated.none { it.german.equals(cleanDe, ignoreCase = true) }) {
-                updated.add(
+            val added = u.independentUsesAdded.coerceIn(0, 4)
+            val idx = list.indexOfFirst { it.german.equals(cleanDe, ignoreCase = true) }
+
+            if (idx >= 0) {
+                val existing = list[idx]
+                val nextUses = if (u.neededHelp && added == 0) {
+                    existing.independentUses.coerceAtMost(3)
+                } else {
+                    (existing.independentUses + added).coerceAtMost(8)
+                }
+                val justMastered = !existing.isMastered && nextUses >= 4
+                val nextDue = when {
+                    justMastered -> now + 3L * dayMs
+                    nextUses < 4 -> now
+                    else -> existing.nextDueMs
+                }
+                list[idx] = existing.copy(
+                    english = u.english.ifBlank { existing.english },
+                    independentUses = nextUses,
+                    box = if (justMastered) 2 else existing.box,
+                    nextDueMs = nextDue
+                )
+            } else {
+                val initialUses = if (u.neededHelp && added == 0) 0 else added
+                list.add(
                     0,
                     SrsPhrase(
                         german = cleanDe,
-                        english = np.english.trim(),
-                        box = 1,
-                        nextDueMs = now + dayMs
+                        english = u.english.trim(),
+                        independentUses = initialUses,
+                        box = if (initialUses >= 4) 2 else 1,
+                        nextDueMs = if (initialUses >= 4) now + 3L * dayMs else now
                     )
                 )
             }
         }
-        saveSrsPhrases(updated)
-        return updated
+
+        // Keep actively learning words at the top so they are easy to see and prioritize
+        val sorted = list.sortedWith(
+            compareBy<SrsPhrase> { it.isMastered }.thenBy { it.independentUses }
+        )
+        saveSrsPhrases(sorted)
+        return sorted
+    }
+
+    fun loadCheckpoint(): SessionCheckpoint? {
+        val raw = prefs.getString("session_checkpoint", null) ?: return null
+        return try {
+            val obj = JSONObject(raw)
+            val unitId = obj.optString("unitId", "").trim()
+            if (unitId.isEmpty()) return null
+
+            val wordsArr = obj.optJSONArray("activeWords") ?: JSONArray()
+            val words = buildList {
+                for (i in 0 until wordsArr.length()) {
+                    val w = wordsArr.optString(i).trim()
+                    if (w.isNotEmpty()) add(w)
+                }
+            }
+            val exArr = obj.optJSONArray("recentExchanges") ?: JSONArray()
+            val exchanges = buildList {
+                for (i in 0 until exArr.length()) {
+                    val eo = exArr.getJSONObject(i)
+                    val txt = eo.optString("text", "").trim()
+                    if (txt.isNotEmpty()) {
+                        add(TranscriptLine(isUser = eo.optBoolean("isUser", false), text = txt))
+                    }
+                }
+            }
+            SessionCheckpoint(
+                unitId = unitId,
+                lastSummary = obj.optString("lastSummary", ""),
+                activeWords = words,
+                recentExchanges = exchanges,
+                updatedAtMs = obj.optLong("updatedAtMs", 0L)
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveCheckpoint(checkpoint: SessionCheckpoint) {
+        val exArr = JSONArray()
+        checkpoint.recentExchanges.takeLast(8).forEach { line ->
+            exArr.put(
+                JSONObject().apply {
+                    put("isUser", line.isUser)
+                    put("text", line.text)
+                }
+            )
+        }
+        val obj = JSONObject().apply {
+            put("unitId", checkpoint.unitId)
+            put("lastSummary", checkpoint.lastSummary)
+            put("activeWords", JSONArray(checkpoint.activeWords.take(6)))
+            put("recentExchanges", exArr)
+            put("updatedAtMs", checkpoint.updatedAtMs)
+        }
+        prefs.edit().putString("session_checkpoint", obj.toString()).apply()
+    }
+
+    fun clearCheckpoint() {
+        prefs.edit().remove("session_checkpoint").apply()
     }
 
     fun resetProgress() {
@@ -149,6 +246,7 @@ class AppStorage(context: Context) {
             .remove("unit_runs")
             .remove("srs_phrases")
             .remove("total_speaking_sec")
+            .remove("session_checkpoint")
             .apply()
     }
 }
