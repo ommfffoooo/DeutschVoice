@@ -14,27 +14,27 @@ enum class CefrStage(
 enum class TrainingMethod(val label: String, val coachStyle: String) {
     BUILDING_BLOCKS(
         "Building Blocks",
-        "Michel Thomas / Pimsleur style: teach 1 new German word at a time with its clear English meaning, drill it through 5-6 varied questions and sentences, then combine it with words already learned."
+        "Introduce 1 new/tricky word or verb pattern with its exact English meaning, test it in a named scenario, then shuffle it back up to 3 times max."
     ),
     SHADOWING(
         "Shadowing & Accent",
-        "Pronunciation & rhythm coach: introduce 1 new German word/phrase with its exact English meaning, give a 1-sentence mouth/sound tip (ch, r, sch, ä/ö/ü), then drill it across 5-6 short spoken prompts."
+        "Model natural German sounds (ch, sch, r, ä/ö/ü, ß) inside realistic short sentences, correct sound errors directly, and shuffle tricky words back."
     ),
     MINI_STORY(
         "Mini-Story",
-        "TPRS comprehensible input: pre-teach any new word in English first, weave it into a simple 2-sentence story, and ask 5-6 quick questions (Who/Where/What/Why) so the learner uses it actively."
+        "Tell a grounded 2-sentence story using named characters and target words (explaining unfamiliar words first), then ask short scenario questions."
     ),
     PATTERN_DRILL(
         "Pattern Reflex",
-        "European pattern drill: explain the new word/pattern in plain English first, then run 5-6 rapid spoken flips (questions, negations, subject swaps, sentences) until the learner produces it without help."
+        "Use named everyday situations to flip grammar patterns (present-tense endings, nicht/kein, der/den, verb order, modal verbs) in shuffled order."
     ),
     REAL_ROLEPLAY(
         "Real Roleplay",
-        "Authentic Goethe/telc phone simulation in character. Explain any unfamiliar German word in plain English immediately and keep recycling target words across 5-6 turns."
+        "Run a realistic phone conversation in character. Correct mistakes directly, have the learner fix them cleanly, and weave tricky words back later."
     ),
     SRS_RECALL(
         "SRS Recall",
-        "Spaced-repetition spoken recall: test previously mastered German words in fresh everyday questions without giving the German away first."
+        "Test due mastered German words inside fresh named scenarios without giving the German away first."
     )
 }
 
@@ -59,10 +59,18 @@ data class SrsPhrase(
     val german: String,
     val english: String,
     val independentUses: Int = 0,
+    val thirdUseAtWordCount: Int = 0,
     val box: Int = 1,
     val nextDueMs: Long = 0L
 ) {
     val isMastered: Boolean get() = independentUses >= 4
+    val isShortTermActive: Boolean get() = independentUses < 3
+    fun isReadyForFourthTest(currentWordCount: Int): Boolean =
+        independentUses == 3 && (currentWordCount - thirdUseAtWordCount) >= 15
+    fun isWaitingForFourthTest(currentWordCount: Int): Boolean =
+        independentUses == 3 && (currentWordCount - thirdUseAtWordCount) < 15
+    fun wordsLeftUntilFourthTest(currentWordCount: Int): Int =
+        (15 - (currentWordCount - thirdUseAtWordCount)).coerceAtLeast(0)
     fun isDue(nowMs: Long = System.currentTimeMillis()): Boolean = isMastered && nextDueMs <= nowMs
 }
 
@@ -91,8 +99,11 @@ data class BackgroundPlan(
     val method: TrainingMethod,
     val masteryStep: Int,
     val learningWords: List<SrsPhrase>,
+    val delayedFourthTestWords: List<SrsPhrase>,
     val masteredWords: List<SrsPhrase>,
     val duePhrases: List<SrsPhrase>,
+    val globalWordCount: Int,
+    val duolingoPosition: String,
     val checkpoint: SessionCheckpoint?,
     val isSrsSession: Boolean
 )
@@ -104,7 +115,7 @@ object BackgroundCurriculum {
         CurriculumUnit("a0_2", 2, CefrStage.A0, "Name, Origin & Living", "ich heiße, ich komme aus, ich wohne in, Und du?", TrainingMethod.BUILDING_BLOCKS),
         CurriculumUnit("a0_3", 3, CefrStage.A0, "'I Would Like' & 'I Have'", "ich möchte, ich habe, bitte, danke, Kaffee, Wasser", TrainingMethod.BUILDING_BLOCKS),
         CurriculumUnit("a0_4", 4, CefrStage.A0, "Survival Help & Negation", "Ich verstehe nicht, langsam bitte, nicht vs kein", TrainingMethod.BUILDING_BLOCKS),
-        CurriculumUnit("a0_5", 5, CefrStage.A0, "W-Questions", "wer, was, wo, wie, woher, warum", TrainingMethod.PATTERN_DRILL),
+        CurriculumUnit("a0_5", 5, CefrStage.A0, "W-Questions & Present Tense", "wer, was, wo, wie, warum + present tense (-e, -st, -t, -en)", TrainingMethod.PATTERN_DRILL),
         CurriculumUnit("a0_6", 6, CefrStage.A0, "Numbers, Time & Days", "1-100, um 8 Uhr, am Montag, Wie viel?", TrainingMethod.PATTERN_DRILL),
 
         // A1: Survival Basics (8 Units)
@@ -143,13 +154,16 @@ object BackgroundCurriculum {
     fun pickNextPlan(
         unitRuns: Map<String, Int>,
         allPhrases: List<SrsPhrase>,
+        globalWordCount: Int,
+        duolingoPosition: String,
         checkpoint: SessionCheckpoint?,
         nowMs: Long = System.currentTimeMillis()
     ): BackgroundPlan {
         val currentUnit = units.firstOrNull { (unitRuns[it.id] ?: 0) < 3 } ?: units.last()
         val runs = unitRuns[currentUnit.id] ?: 0
 
-        val learningWords = allPhrases.filter { !it.isMastered }
+        val learningWords = allPhrases.filter { it.isShortTermActive }
+        val delayedFourthTests = allPhrases.filter { it.isReadyForFourthTest(globalWordCount) }
         val masteredWords = allPhrases.filter { it.isMastered }
         val due = masteredWords.filter { it.isDue(nowMs) }
 
@@ -158,15 +172,17 @@ object BackgroundCurriculum {
                 (it.lastSummary.isNotBlank() || it.recentExchanges.isNotEmpty())
         }
 
-        // Only trigger an SRS recall call if there is no unfinished mid-lesson checkpoint
         if (activeCheckpoint == null && due.size >= 5) {
             return BackgroundPlan(
                 unit = currentUnit,
                 method = TrainingMethod.SRS_RECALL,
                 masteryStep = runs,
                 learningWords = learningWords.take(8),
-                masteredWords = masteredWords.take(20),
+                delayedFourthTestWords = delayedFourthTests.take(5),
+                masteredWords = masteredWords.take(25),
                 duePhrases = due.take(8),
+                globalWordCount = globalWordCount,
+                duolingoPosition = duolingoPosition,
                 checkpoint = null,
                 isSrsSession = true
             )
@@ -187,8 +203,11 @@ object BackgroundCurriculum {
             method = method,
             masteryStep = runs,
             learningWords = learningWords.take(10),
+            delayedFourthTestWords = delayedFourthTests.take(5),
             masteredWords = masteredWords.take(25),
             duePhrases = due.take(5),
+            globalWordCount = globalWordCount,
+            duolingoPosition = duolingoPosition,
             checkpoint = activeCheckpoint,
             isSrsSession = false
         )
