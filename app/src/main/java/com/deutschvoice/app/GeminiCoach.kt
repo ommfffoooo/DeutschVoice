@@ -1,328 +1,349 @@
 package com.deutschvoice.app
 
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
-class GeminiCoach {
+class GeminiLiveAgent {
+    private val liveModels = listOf(
+        "models/gemini-4-live",
+        "models/gemini-3.1-flash-live-preview",
+        "models/gemini-2.5-flash-native-audio-preview-12-2025"
+    )
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    private var socket: WebSocket? = null
+    private val active = AtomicBoolean(false)
+    private val setupDone = AtomicBoolean(false)
+    private var modelIndex = 0
+    private var currentApiKey = ""
+    private var currentSystemPrompt = ""
+    private var callbacks: Callbacks? = null
+
+    interface Callbacks {
+        fun onConnected(modelName: String)
+        fun onAiAudioChunk(pcm24k: ByteArray)
+        fun onAiTranscriptDelta(text: String)
+        fun onUserTranscriptDelta(text: String)
+        fun onInterrupted()
+        fun onTurnComplete()
+        fun onError(message: String)
+        fun onClosed()
+    }
+
+    fun connect(apiKey: String, plan: BackgroundPlan, listener: Callbacks) {
+        disconnect()
+        currentApiKey = apiKey.trim()
+        currentSystemPrompt = buildBackgroundTutorPrompt(plan)
+        callbacks = listener
+        modelIndex = 0
+        active.set(true)
+        openCurrentModel()
+    }
+
+    private fun openCurrentModel() {
+        if (!active.get()) return
+        setupDone.set(false)
+        val model = liveModels[modelIndex]
+        val url =
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$currentApiKey"
+
+        val request = Request.Builder().url(url).build()
+        socket = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val setupMsg = JSONObject().apply {
+                    put("setup", JSONObject().apply {
+                        put("model", model)
+                        put("generationConfig", JSONObject().apply {
+                            put("responseModalities", JSONArray().put("AUDIO"))
+                            put("speechConfig", JSONObject().apply {
+                                put("voiceConfig", JSONObject().apply {
+                                    put("prebuiltVoiceConfig", JSONObject().apply {
+                                        put("voiceName", "Aoede")
+                                    })
+                                })
+                            })
+                        })
+                        put("systemInstruction", JSONObject().apply {
+                            put("parts", JSONArray().put(JSONObject().put("text", currentSystemPrompt)))
+                        })
+                        put("inputAudioTranscription", JSONObject())
+                        put("outputAudioTranscription", JSONObject())
+                    })
+                }
+                webSocket.send(setupMsg.toString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleServerJson(webSocket, text, model)
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handleServerJson(webSocket, bytes.utf8(), model)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!active.get()) return
+                if (!setupDone.get() && modelIndex + 1 < liveModels.size) {
+                    modelIndex++
+                    openCurrentModel()
+                    return
+                }
+                active.set(false)
+                if (!setupDone.get()) {
+                    callbacks?.onError(reason.ifBlank { "Closed ($code)" })
+                } else {
+                    callbacks?.onClosed()
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!active.get()) return
+                if (!setupDone.get() && modelIndex + 1 < liveModels.size) {
+                    modelIndex++
+                    openCurrentModel()
+                    return
+                }
+                active.set(false)
+                val codeInfo = response?.code?.let { " (HTTP $it)" } ?: ""
+                callbacks?.onError("${t.message ?: "Connection failed"}$codeInfo")
+            }
+        })
+    }
+
+    private fun handleServerJson(webSocket: WebSocket, raw: String, model: String) {
+        if (!active.get()) return
+        try {
+            val root = JSONObject(raw)
+
+            if (root.has("setupComplete")) {
+                if (setupDone.compareAndSet(false, true)) {
+                    callbacks?.onConnected(model.removePrefix("models/"))
+                    // Prompt tutor to greet and begin Step 1 immediately
+                    val kickoff = JSONObject().apply {
+                        put("clientContent", JSONObject().apply {
+                            put("turns", JSONArray().put(
+                                JSONObject().apply {
+                                    put("role", "user")
+                                    put("parts", JSONArray().put(
+                                        JSONObject().put(
+                                            "text",
+                                            "Start the live voice session now. Greet me warmly in 1 short sentence and immediately teach or prompt Step 1."
+                                        )
+                                    ))
+                                }
+                            ))
+                            put("turnComplete", true)
+                        })
+                    }
+                    webSocket.send(kickoff.toString())
+                }
+                return
+            }
+
+            val sc = root.optJSONObject("serverContent") ?: return
+
+            if (sc.optBoolean("interrupted", false)) {
+                callbacks?.onInterrupted()
+            }
+
+            val inTrans = sc.optJSONObject("inputTranscription")?.optString("text", "").orEmpty()
+            if (inTrans.isNotEmpty()) {
+                callbacks?.onUserTranscriptDelta(inTrans)
+            }
+
+            val outTrans = sc.optJSONObject("outputTranscription")?.optString("text", "").orEmpty()
+            if (outTrans.isNotEmpty()) {
+                callbacks?.onAiTranscriptDelta(outTrans)
+            }
+
+            val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val inline = parts.getJSONObject(i).optJSONObject("inlineData") ?: continue
+                    val mime = inline.optString("mimeType", "")
+                    val data = inline.optString("data", "")
+                    if (mime.startsWith("audio/pcm") && data.isNotEmpty()) {
+                        val pcm = Base64.decode(data, Base64.DEFAULT)
+                        callbacks?.onAiAudioChunk(pcm)
+                    }
+                }
+            }
+
+            if (sc.optBoolean("turnComplete", false)) {
+                callbacks?.onTurnComplete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun sendMicAudioChunk(pcm16k: ByteArray) {
+        if (!active.get() || !setupDone.get()) return
+        val ws = socket ?: return
+        val b64 = Base64.encodeToString(pcm16k, Base64.NO_WRAP)
+        val msg = JSONObject().apply {
+            put("realtimeInput", JSONObject().apply {
+                put("audio", JSONObject().apply {
+                    put("mimeType", "audio/pcm;rate=16000")
+                    put("data", b64)
+                })
+            })
+        }
+        ws.send(msg.toString())
+    }
+
+    fun sendQuickNudge(text: String) {
+        if (!active.get() || !setupDone.get()) return
+        val ws = socket ?: return
+        val msg = JSONObject().apply {
+            put("realtimeInput", JSONObject().apply {
+                put("text", text)
+            })
+        }
+        ws.send(msg.toString())
+    }
+
+    fun disconnect() {
+        active.set(false)
+        setupDone.set(false)
+        try {
+            socket?.close(1000, "Session ended")
+        } catch (_: Exception) {
+        }
+        socket = null
+    }
+
+    private fun buildBackgroundTutorPrompt(plan: BackgroundPlan): String {
+        val unit = plan.unit
+        val stageRule = when (unit.stage) {
+            CefrStage.A0 -> "The learner knows ALMOST NOTHING in German right now and speaks B1 English. Speak ~85% in clear, simple everyday English and ~15% in slow, crystal-clear native German. Teach ONLY 1 tiny phrase (2 to 4 German words) per turn, explain its literal word-by-word meaning simply, pronounce it clearly, and ask the user to repeat it."
+            CefrStage.A1 -> "The learner is at early A1 survival level and speaks B1 English. Use ~60% simple friendly English to coach and ~40% clear German. Build short practical sentences (3 to 7 words) and gently fix mistakes immediately by having them repeat the right version."
+            CefrStage.A2 -> "The learner is at A2 level. Speak ~75% natural clear German and ~25% brief English tips only when explaining a trick (like verb order or past tense) or if they ask."
+            CefrStage.B1 -> "The learner is training for B1 fluency. Speak ~95% authentic German at a natural conversational pace. Only use English if they ask directly."
+        }
+
+        val srsLine = when {
+            plan.isSrsSession && plan.duePhrases.isNotEmpty() ->
+                "DUE SRS PHRASES TO TEST ALOUD ONE BY ONE: " +
+                    plan.duePhrases.joinToString(" | ") { "${it.german} (${it.english})" }
+            plan.knownPhrases.isNotEmpty() ->
+                "Phrases the learner already practiced earlier (naturally recycle 1-2): " +
+                    plan.knownPhrases.joinToString("; ") { "${it.german} = ${it.english}" }
+            else -> "This is the learner's very first session from zero."
+        }
+
+        return listOf(
+            "You are a warm, responsive, human-sounding personal German voice tutor guiding a B1 English speaker smoothly from ZERO German to B1 fluency in the background.",
+            "NEVER ask the user to pick a menu or unit—you silently run the lesson plan for them like an expert private tutor on a real voice call.",
+            "CURRENT BACKGROUND LESSON: Unit ${unit.number}/32 — ${unit.title} (${unit.stage.code}) | Pass ${plan.masteryStep + 1}/3.",
+            "GRAMMAR & VOCAB FOCUS: ${unit.grammarFocus}",
+            "EUROPEAN METHOD FOR THIS SESSION: ${plan.method.label} — ${plan.method.coachStyle}",
+            stageRule,
+            srsLine,
+            "LIVE VOICE AGENT RULES:",
+            "1. Keep EVERY spoken turn concise (2 to 3 short sentences max) so the conversation feels fast, natural, and interactive like ChatGPT Voice or Gemini Live.",
+            "2. Never read markdown symbols, bullet points, or emojis aloud.",
+            "3. When switching between English and German, pronounce every German word with an authentic native German accent, slightly slower at A0/A1.",
+            "4. If the user sounds confused, silent, or asks in English ('how do I say...?'), answer immediately in simple English and give them one tiny German phrase to repeat.",
+            "5. If the user asks to talk about a different topic or level, adapt seamlessly while keeping the European coaching style."
+        ).joinToString("\n")
+    }
+}
+
+class BackgroundProgressAnalyzer {
     private val endpoint =
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun runCallTurn(
+    data class SessionAnalysis(
+        val newPhrases: List<SrsPhrase>,
+        val passedDue: List<String>,
+        val missedDue: List<String>
+    )
+
+    suspend fun analyzeSession(
         apiKey: String,
-        config: CallSessionConfig,
-        currentStep: Int,
-        knownPhrases: List<SrsPhrase>,
-        history: List<Pair<String, String>>,
-        isOpening: Boolean = false,
-        textInput: String? = null,
-        audioWavBase64: String? = null
-    ): CoachTurnResponse = withContext(Dispatchers.IO) {
-        val unit = config.unit
-        val stageGuidance = when (unit.stage) {
-            CefrStage.A0 -> "CEFR A0 (KNOWS ZERO GERMAN): Explain everything in very clear, everyday B1 English inside `english_coach` (max 2-3 short sentences, zero heavy grammar jargon). Teach only 2 to 5 German words at a time in `german_to_say`. Never throw untaught German at the learner."
-            CefrStage.A1 -> "CEFR A1 (SURVIVAL): Use short friendly B1 English in `english_coach` (1-2 sentences) to guide, praise, and fix errors simply. Keep `german_to_say` practical and short (3 to 8 words)."
-            CefrStage.A2 -> "CEFR A2 (EVERYDAY): Speak mostly natural A2 German in `german_to_say` (1-2 sentences). Put a short 1-sentence English tip in `english_coach` only when teaching a trick, fixing an important error (like verb order), or when the user asks."
-            CefrStage.B1 -> "CEFR B1 (FLUENCY): Speak natural B1 German in `german_to_say` (1-2 sentences + engaging question). Keep `english_coach` empty \"\" unless explaining a subtle nuance or the user asks in English. Still log natural B1 upgrades in `better_german`."
+        transcript: List<TranscriptLine>,
+        duePhrases: List<SrsPhrase>
+    ): SessionAnalysis = withContext(Dispatchers.IO) {
+        val convo = transcript.takeLast(24).joinToString("\n") {
+            "${if (it.isUser) "Learner" else "Tutor"}: ${it.text}"
         }
-
-        val methodGuidance = when (config.method) {
-            TrainingMethod.BUILDING_BLOCKS -> listOf(
-                "METHOD: BUILDING BLOCKS (Michel Thomas / Pimsleur style).",
-                "- Introduce ONE small word/chunk, explain its simple English mapping, have the user repeat it, then immediately combine it with an earlier word to build a real sentence from memory.",
-                "- In the last 2 steps of the call, run a mini 2-turn conversation using ONLY the chunks built in this call."
-            ).joinToString("\n")
-
-            TrainingMethod.SHADOWING -> listOf(
-                "METHOD: SHADOWING & PRONUNCIATION.",
-                "- Focus on German sounds (ch, sch, r, ei/ie, ä/ö/ü) and natural sentence melody.",
-                "- Give ONE crisp, authentic German phrase per turn in `german_to_say` and give a tiny practical mouth/sound tip in `english_coach` (e.g. 'round your lips for ü').",
-                "- Listen carefully to the user's pronunciation and coach them to shadow smoothly."
-            ).joinToString("\n")
-
-            TrainingMethod.MINI_STORY -> listOf(
-                "METHOD: MINI-STORY / COMPREHENSIBLE INPUT (TPRS style).",
-                "- Tell a lively, memorable mini-story 1-2 sentences at a time at the user's exact level using the unit's grammar/vocab.",
-                "- After each tiny piece of the story, ask ONE super simple question (yes/no, either/or, or Who/Where/Why) so the learner answers aloud and absorbs grammar subconsciously without memorizing charts."
-            ).joinToString("\n")
-
-            TrainingMethod.PATTERN_DRILL -> listOf(
-                "METHOD: EUROPEAN PATTERN DRILL (Grammar Reflex).",
-                "- Run rapid-fire spoken transformations focused on: ${unit.grammarFocus}.",
-                "- Example: give a simple starter sentence and ask the learner to flip it (present -> past, positive -> negative, insert 'kann'/'weil', or change the subject).",
-                "- Keep corrections instant and encouraging so the grammar pattern becomes muscle memory."
-            ).joinToString("\n")
-
-            TrainingMethod.REAL_ROLEPLAY -> listOf(
-                "METHOD: REAL-LIFE GOETHE/TELC PHONE SIMULATION.",
-                "- Stay in character as ${unit.tutorName} on a realistic German phone call about '${unit.title}'.",
-                "- Keep replies natural and short with a clear follow-up question. If the learner is A0/A1, give brief English scaffolding in `english_coach` whenever they hesitate."
-            ).joinToString("\n")
-
-            TrainingMethod.SRS_RECALL -> {
-                val targetList = config.srsTargets.take(8).joinToString(" | ") { "${it.german} (${it.english})" }
-                listOf(
-                    "METHOD: SPACED-REPETITION VOICE RECALL (Leitner SRS).",
-                    "- Your job is to test these exact saved phrases in spoken context: $targetList",
-                    "- Test ONE phrase per turn: give an English meaning or mini real-life cue in `english_coach` and ask the learner to say the German phrase aloud (without giving it away first unless they are stuck!).",
-                    "- Put the tested German phrase in `reviewed_passed` if they recalled it correctly, or in `reviewed_missed` if they forgot or needed help."
-                ).joinToString("\n")
-            }
-        }
-
-        val memorySummary = if (knownPhrases.isNotEmpty()) {
-            "Learner's existing German memory bank (reuse 1 naturally when helpful): " +
-                knownPhrases.take(15).joinToString("; ") { "${it.german} = ${it.english}" }
-        } else {
-            "Learner has zero saved German phrases yet—treat them as a true starter."
-        }
-
-        val systemText = listOf(
-            "You are ${unit.tutorName}, an expert European multilingual German voice coach taking a B1 English speaker from zero German to B1 fluency.",
-            "Unit: ${unit.title} (${unit.stage.code}) | Focus: ${unit.grammarFocus} | Step $currentStep of ${config.totalSteps}",
-            stageGuidance,
-            methodGuidance,
-            memorySummary,
-            "AUDIO & OUTPUT RULES:",
-            "1. The phone speaks `english_coach` with a US English voice, pauses, then speaks `german_to_say` with a German voice. NEVER put full German sentences inside `english_coach` or English explanations inside `german_to_say`.",
-            "2. `german_phonetic`: Easy English sound-out for `german_to_say` (example: 'ikh MUKH-tuh EYE-nen KAF-eh').",
-            "3. `word_by_word`: Literal word-by-word English map (example: 'ich = I | möchte = would like').",
-            "4. `your_next_task`: Clear 1-line English cue telling the caller exactly what to say now.",
-            "5. `better_german`: If the learner made a grammar/word error or answered in English when German was expected, provide the clean natural German version here. Otherwise \"\".",
-            "6. `learned_phrases`: 0 to 2 high-value reusable phrases taught/practiced on this turn (german, english, phonetic) when `step_passed` is true.",
-            "7. `reviewed_passed` / `reviewed_missed`: Only populate during SRS Recall calls with the exact German phrases tested on this turn.",
-            "8. When `currentStep >= ${config.totalSteps}` and they pass, celebrate their progress warmly in `english_coach`, give one final natural German sign-off, and set `your_next_task` to 'Call complete! Tap End for your review.'"
+        val dueList = duePhrases.joinToString(", ") { it.german }
+        val prompt = listOf(
+            "Analyze this short German voice coaching transcript and extract learning progress.",
+            "1. `new_phrases`: 0 to 4 key German words or short phrases taught or practiced well (with concise English meaning).",
+            if (dueList.isNotBlank()) "2. From these due SRS phrases [$dueList], list which ones the learner recalled well in `passed_due` and which ones they struggled with in `missed_due`." else "2. Leave `passed_due` and `missed_due` empty.",
+            "TRANSCRIPT:",
+            convo
         ).joinToString("\n")
-
-        val contents = JSONArray()
-        history.takeLast(12).forEach { (role, msg) ->
-            contents.put(
-                JSONObject().apply {
-                    put("role", role)
-                    put("parts", JSONArray().put(JSONObject().put("text", msg)))
-                }
-            )
-        }
-
-        val userParts = JSONArray()
-        when {
-            isOpening -> {
-                userParts.put(
-                    JSONObject().put(
-                        "text",
-                        "Start Step 1 of this live voice call right now with a fresh, engaging opening that fits the selected method (${config.method.shortName}) and CEFR stage (${unit.stage.code}). Set `heard_transcript` to \"\" and `step_passed` to false."
-                    )
-                )
-            }
-            !audioWavBase64.isNullOrBlank() -> {
-                userParts.put(
-                    JSONObject().put(
-                        "text",
-                        "Listen to the learner's live voice turn (they may speak German, ask in English, or hesitate) and respond following all method and CEFR rules."
-                    )
-                )
-                userParts.put(
-                    JSONObject().put(
-                        "inlineData",
-                        JSONObject().apply {
-                            put("mimeType", "audio/wav")
-                            put("data", audioWavBase64)
-                        }
-                    )
-                )
-            }
-            else -> {
-                userParts.put(JSONObject().put("text", textInput ?: ""))
-            }
-        }
-        contents.put(
-            JSONObject().apply {
-                put("role", "user")
-                put("parts", userParts)
-            }
-        )
 
         val schema = JSONObject().apply {
             put("type", "OBJECT")
             put("properties", JSONObject().apply {
-                put("heard_transcript", JSONObject().put("type", "STRING"))
-                put("english_coach", JSONObject().put("type", "STRING"))
-                put("german_to_say", JSONObject().put("type", "STRING"))
-                put("german_phonetic", JSONObject().put("type", "STRING"))
-                put("word_by_word", JSONObject().put("type", "STRING"))
-                put("your_next_task", JSONObject().put("type", "STRING"))
-                put("better_german", JSONObject().put("type", "STRING"))
-                put("step_passed", JSONObject().put("type", "BOOLEAN"))
-                put("learned_phrases", JSONObject().apply {
+                put("new_phrases", JSONObject().apply {
                     put("type", "ARRAY")
                     put("items", JSONObject().apply {
                         put("type", "OBJECT")
                         put("properties", JSONObject().apply {
                             put("german", JSONObject().put("type", "STRING"))
                             put("english", JSONObject().put("type", "STRING"))
-                            put("phonetic", JSONObject().put("type", "STRING"))
                         })
-                        put("required", JSONArray(listOf("german", "english", "phonetic")))
+                        put("required", JSONArray(listOf("german", "english")))
                     })
                 })
-                put("reviewed_passed", JSONObject().apply {
+                put("passed_due", JSONObject().apply {
                     put("type", "ARRAY")
                     put("items", JSONObject().put("type", "STRING"))
                 })
-                put("reviewed_missed", JSONObject().apply {
+                put("missed_due", JSONObject().apply {
                     put("type", "ARRAY")
                     put("items", JSONObject().put("type", "STRING"))
                 })
             })
-            put(
-                "required",
-                JSONArray(
-                    listOf(
-                        "heard_transcript",
-                        "english_coach",
-                        "german_to_say",
-                        "german_phonetic",
-                        "word_by_word",
-                        "your_next_task",
-                        "better_german",
-                        "step_passed",
-                        "learned_phrases",
-                        "reviewed_passed",
-                        "reviewed_missed"
-                    )
-                )
-            )
+            put("required", JSONArray(listOf("new_phrases", "passed_due", "missed_due")))
         }
 
         val payload = JSONObject().apply {
-            put(
-                "systemInstruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText)))
-            )
-            put("contents", contents)
-            put("generationConfig", JSONObject().apply {
-                put("responseMimeType", "application/json")
-                put("responseSchema", schema)
-            })
-        }
-
-        val rawText = postJson(apiKey, payload)
-        val obj = JSONObject(rawText)
-
-        val learnedArr = obj.optJSONArray("learned_phrases") ?: JSONArray()
-        val learned = buildList {
-            for (i in 0 until learnedArr.length()) {
-                val p = learnedArr.getJSONObject(i)
-                val de = p.optString("german", "").trim()
-                if (de.isNotEmpty()) {
-                    add(
-                        SrsPhrase(
-                            german = de,
-                            english = p.optString("english", "").trim(),
-                            phonetic = p.optString("phonetic", "").trim()
-                        )
-                    )
+            put("contents", JSONArray().put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().put(JSONObject().put("text", prompt)))
                 }
-            }
-        }
-        val passedArr = obj.optJSONArray("reviewed_passed") ?: JSONArray()
-        val passed = buildList {
-            for (i in 0 until passedArr.length()) {
-                val s = passedArr.optString(i).trim()
-                if (s.isNotEmpty()) add(s)
-            }
-        }
-        val missedArr = obj.optJSONArray("reviewed_missed") ?: JSONArray()
-        val missed = buildList {
-            for (i in 0 until missedArr.length()) {
-                val s = missedArr.optString(i).trim()
-                if (s.isNotEmpty()) add(s)
-            }
-        }
-
-        CoachTurnResponse(
-            heardTranscript = obj.optString("heard_transcript", ""),
-            englishCoach = obj.optString("english_coach", ""),
-            germanToSay = obj.optString("german_to_say", ""),
-            germanPhonetic = obj.optString("german_phonetic", ""),
-            wordByWord = obj.optString("word_by_word", ""),
-            yourNextTask = obj.optString("your_next_task", ""),
-            betterGerman = obj.optString("better_german", ""),
-            stepPassed = obj.optBoolean("step_passed", false),
-            learnedPhrases = learned,
-            reviewedPassed = passed,
-            reviewedMissed = missed
-        )
-    }
-
-    suspend fun generateCustomUnit(
-        apiKey: String,
-        topic: String,
-        stage: CefrStage,
-        unitNumber: Int,
-        preferredMethod: TrainingMethod
-    ): CurriculumUnit = withContext(Dispatchers.IO) {
-        val prompt = listOf(
-            "Design 1 focused German speaking curriculum unit for a learner at CEFR ${stage.code} (${stage.title}).",
-            "User requested topic: $topic",
-            "Keep `title` short (3-5 words), `goal` 1 clear practical sentence, and `grammar_focus` a concise list of the key German words/patterns."
-        ).joinToString("\n")
-
-        val schema = JSONObject().apply {
-            put("type", "OBJECT")
-            put("properties", JSONObject().apply {
-                put("title", JSONObject().put("type", "STRING"))
-                put("goal", JSONObject().put("type", "STRING"))
-                put("grammar_focus", JSONObject().put("type", "STRING"))
-            })
-            put("required", JSONArray(listOf("title", "goal", "grammar_focus")))
-        }
-
-        val payload = JSONObject().apply {
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().apply {
-                        put("role", "user")
-                        put("parts", JSONArray().put(JSONObject().put("text", prompt)))
-                    }
-                )
-            )
+            ))
             put("generationConfig", JSONObject().apply {
                 put("responseMimeType", "application/json")
                 put("responseSchema", schema)
             })
         }
 
-        val obj = JSONObject(postJson(apiKey, payload))
-        CurriculumUnit(
-            id = "ai_unit_${System.currentTimeMillis()}",
-            number = unitNumber,
-            stage = stage,
-            title = obj.optString("title", topic).ifBlank { topic },
-            goal = obj.optString("goal", "Practice $topic in spoken German"),
-            grammarFocus = obj.optString("grammar_focus", topic),
-            tutorName = "Lukas",
-            recommendedMethod = preferredMethod,
-            isCustom = true
-        )
-    }
-
-    private fun postJson(apiKey: String, payload: JSONObject): String {
         val req = Request.Builder()
             .url(endpoint)
             .addHeader("x-goog-api-key", apiKey)
@@ -330,22 +351,38 @@ class GeminiCoach {
             .build()
 
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string() ?: ""
-            if (!res.isSuccessful) {
-                val msg = try {
-                    JSONObject(body).optJSONObject("error")?.optString("message")
-                } catch (_: Exception) {
-                    null
-                }
-                throw Exception(msg?.ifBlank { null } ?: "HTTP ${res.code}")
-            }
-            return JSONObject(body)
+            if (!res.isSuccessful) return@withContext SessionAnalysis(emptyList(), emptyList(), emptyList())
+            val body = res.body?.string() ?: return@withContext SessionAnalysis(emptyList(), emptyList(), emptyList())
+            val raw = JSONObject(body)
                 .getJSONArray("candidates")
                 .getJSONObject(0)
                 .getJSONObject("content")
                 .getJSONArray("parts")
                 .getJSONObject(0)
                 .getString("text")
+            val obj = JSONObject(raw)
+
+            val newArr = obj.optJSONArray("new_phrases") ?: JSONArray()
+            val newList = buildList {
+                for (i in 0 until newArr.length()) {
+                    val item = newArr.getJSONObject(i)
+                    val de = item.optString("german", "").trim()
+                    if (de.isNotEmpty()) {
+                        add(SrsPhrase(german = de, english = item.optString("english", "").trim()))
+                    }
+                }
+            }
+            val passedArr = obj.optJSONArray("passed_due") ?: JSONArray()
+            val passed = buildList {
+                for (i in 0 until passedArr.length()) add(passedArr.optString(i).trim())
+            }.filter { it.isNotEmpty() }
+
+            val missedArr = obj.optJSONArray("missed_due") ?: JSONArray()
+            val missed = buildList {
+                for (i in 0 until missedArr.length()) add(missedArr.optString(i).trim())
+            }.filter { it.isNotEmpty() }
+
+            SessionAnalysis(newList, passed, missed)
         }
     }
 }
