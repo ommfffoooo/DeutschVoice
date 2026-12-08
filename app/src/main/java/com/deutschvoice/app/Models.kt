@@ -14,27 +14,27 @@ enum class CefrStage(
 enum class TrainingMethod(val label: String, val coachStyle: String) {
     BUILDING_BLOCKS(
         "Building Blocks",
-        "Michel Thomas / Pimsleur style: teach 1 tiny 2-to-4-word chunk in plain B1 English, have the user say it aloud, then immediately combine it with earlier words into a short sentence."
+        "Michel Thomas / Pimsleur style: teach 1 new German word at a time with its clear English meaning, drill it through 5-6 varied questions and sentences, then combine it with words already learned."
     ),
     SHADOWING(
         "Shadowing & Accent",
-        "Pronunciation & rhythm coach: model one crisp German phrase slowly, give a 1-sentence mouth/sound tip (ch, r, sch, ä/ö/ü), and have the user mimic your exact rhythm."
+        "Pronunciation & rhythm coach: introduce 1 new German word/phrase with its exact English meaning, give a 1-sentence mouth/sound tip (ch, r, sch, ä/ö/ü), then drill it across 5-6 short spoken prompts."
     ),
     MINI_STORY(
         "Mini-Story",
-        "TPRS comprehensible input: tell a simple 2-sentence story at the user's exact level using the target grammar, then ask quick easy questions (Who/Where/Why) so they absorb patterns naturally."
+        "TPRS comprehensible input: pre-teach any new word in English first, weave it into a simple 2-sentence story, and ask 5-6 quick questions (Who/Where/What/Why) so the learner uses it actively."
     ),
     PATTERN_DRILL(
         "Pattern Reflex",
-        "European audio-lingual reflex drill: rapid-fire spoken flips (present to past, positive to negative, inserting kann/weil, or changing der to den) until word order is automatic."
+        "European pattern drill: explain the new word/pattern in plain English first, then run 5-6 rapid spoken flips (questions, negations, subject swaps, sentences) until the learner produces it without help."
     ),
     REAL_ROLEPLAY(
         "Real Roleplay",
-        "Authentic Goethe/telc phone simulation in character. Keep turns short (1-2 sentences) with a natural follow-up question, adding quick English help only if the learner freezes."
+        "Authentic Goethe/telc phone simulation in character. Explain any unfamiliar German word in plain English immediately and keep recycling target words across 5-6 turns."
     ),
     SRS_RECALL(
         "SRS Recall",
-        "Spaced-repetition spoken recall: test the due German phrases naturally by giving an English cue or mini situation and having the user recall the German aloud."
+        "Spaced-repetition spoken recall: test previously mastered German words in fresh everyday questions without giving the German away first."
     )
 }
 
@@ -58,24 +58,43 @@ data class CurriculumUnit(
 data class SrsPhrase(
     val german: String,
     val english: String,
+    val independentUses: Int = 0,
     val box: Int = 1,
     val nextDueMs: Long = 0L
 ) {
-    fun isDue(nowMs: Long = System.currentTimeMillis()): Boolean = nextDueMs <= nowMs
+    val isMastered: Boolean get() = independentUses >= 4
+    fun isDue(nowMs: Long = System.currentTimeMillis()): Boolean = isMastered && nextDueMs <= nowMs
 }
 
-data class BackgroundPlan(
-    val unit: CurriculumUnit,
-    val method: TrainingMethod,
-    val masteryStep: Int,
-    val duePhrases: List<SrsPhrase>,
-    val knownPhrases: List<SrsPhrase>,
-    val isSrsSession: Boolean
+data class WordMasteryUpdate(
+    val german: String,
+    val english: String,
+    val independentUsesAdded: Int,
+    val neededHelp: Boolean
 )
 
 data class TranscriptLine(
     val isUser: Boolean,
     val text: String
+)
+
+data class SessionCheckpoint(
+    val unitId: String,
+    val lastSummary: String,
+    val activeWords: List<String>,
+    val recentExchanges: List<TranscriptLine>,
+    val updatedAtMs: Long
+)
+
+data class BackgroundPlan(
+    val unit: CurriculumUnit,
+    val method: TrainingMethod,
+    val masteryStep: Int,
+    val learningWords: List<SrsPhrase>,
+    val masteredWords: List<SrsPhrase>,
+    val duePhrases: List<SrsPhrase>,
+    val checkpoint: SessionCheckpoint?,
+    val isSrsSession: Boolean
 )
 
 object BackgroundCurriculum {
@@ -124,25 +143,35 @@ object BackgroundCurriculum {
     fun pickNextPlan(
         unitRuns: Map<String, Int>,
         allPhrases: List<SrsPhrase>,
+        checkpoint: SessionCheckpoint?,
         nowMs: Long = System.currentTimeMillis()
     ): BackgroundPlan {
         val currentUnit = units.firstOrNull { (unitRuns[it.id] ?: 0) < 3 } ?: units.last()
         val runs = unitRuns[currentUnit.id] ?: 0
-        val due = allPhrases.filter { it.isDue(nowMs) }
 
-        // Automatically run a spaced-repetition recall warmup if 5+ phrases are due
-        if (due.size >= 5) {
+        val learningWords = allPhrases.filter { !it.isMastered }
+        val masteredWords = allPhrases.filter { it.isMastered }
+        val due = masteredWords.filter { it.isDue(nowMs) }
+
+        val activeCheckpoint = checkpoint?.takeIf {
+            it.unitId == currentUnit.id &&
+                (it.lastSummary.isNotBlank() || it.recentExchanges.isNotEmpty())
+        }
+
+        // Only trigger an SRS recall call if there is no unfinished mid-lesson checkpoint
+        if (activeCheckpoint == null && due.size >= 5) {
             return BackgroundPlan(
                 unit = currentUnit,
                 method = TrainingMethod.SRS_RECALL,
                 masteryStep = runs,
+                learningWords = learningWords.take(8),
+                masteredWords = masteredWords.take(20),
                 duePhrases = due.take(8),
-                knownPhrases = allPhrases.take(15),
+                checkpoint = null,
                 isSrsSession = true
             )
         }
 
-        // Automatically rotate European methods across the 3 mastery passes of each unit
         val method = when (runs) {
             0 -> currentUnit.firstMethod
             1 -> if (currentUnit.firstMethod == TrainingMethod.PATTERN_DRILL) {
@@ -157,8 +186,10 @@ object BackgroundCurriculum {
             unit = currentUnit,
             method = method,
             masteryStep = runs,
+            learningWords = learningWords.take(10),
+            masteredWords = masteredWords.take(25),
             duePhrases = due.take(5),
-            knownPhrases = allPhrases.take(15),
+            checkpoint = activeCheckpoint,
             isSrsSession = false
         )
     }
