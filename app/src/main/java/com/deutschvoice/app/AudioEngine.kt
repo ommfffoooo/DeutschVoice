@@ -3,7 +3,9 @@ package com.deutschvoice.app
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -11,8 +13,10 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,6 +36,7 @@ class LiveDuplexAudioEngine(context: Context) {
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     private var audioTrack: AudioTrack? = null
+    private var focusRequest: AudioFocusRequest? = null
 
     private var recordThread: Thread? = null
     private var playThread: Thread? = null
@@ -40,25 +45,40 @@ class LiveDuplexAudioEngine(context: Context) {
 
     private var onAiLevelCb: ((Float) -> Unit)? = null
     private var onAiSpeakingCb: ((Boolean) -> Unit)? = null
+    private var onRouteChangedCb: ((String) -> Unit)? = null
+
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            if (running.get()) applyBestAudioRoute()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            if (running.get()) applyBestAudioRoute()
+        }
+    }
 
     @SuppressLint("MissingPermission")
-    @Suppress("DEPRECATION")
     fun start(
         onMicPcm16k: (ByteArray) -> Unit,
         onMicLevel: (Float) -> Unit,
         onAiLevel: (Float) -> Unit,
-        onAiSpeaking: (Boolean) -> Unit
+        onAiSpeaking: (Boolean) -> Unit,
+        onRouteChanged: (String) -> Unit
     ): Boolean {
         stop()
         onAiLevelCb = onAiLevel
         onAiSpeakingCb = onAiSpeaking
+        onRouteChangedCb = onRouteChanged
 
-        // Enable Android voice communication mode so hardware echo cancellation works
+        requestCallAudioFocus()
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            if (!isExternalAudioConnected()) {
-                audioManager.isSpeakerphoneOn = true
-            }
+        } catch (_: Exception) {
+        }
+
+        val routedToBluetooth = applyBestAudioRoute()
+        try {
+            audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
         } catch (_: Exception) {
         }
 
@@ -113,7 +133,8 @@ class LiveDuplexAudioEngine(context: Context) {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(minOutBuf * 2, 9600))
+            // 500ms buffer prevents stutter/crackles on mobile data
+            .setBufferSizeInBytes(maxOf(minOutBuf * 4, 24000))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
@@ -124,11 +145,25 @@ class LiveDuplexAudioEngine(context: Context) {
         running.set(true)
 
         track.play()
-        rec.startRecording()
 
-        // Thread 1: Stream 100ms 16kHz PCM chunks from microphone
+        // Thread 1: Stream 40ms 16kHz PCM chunks from mic (or Bluetooth headset mic)
         recordThread = Thread {
-            val bytesPerChunk = 3200 // 100ms at 16kHz 16-bit mono
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            if (routedToBluetooth) {
+                try {
+                    Thread.sleep(260) // let Bluetooth SCO mic link settle
+                } catch (_: InterruptedException) {
+                }
+            }
+            if (!running.get()) return@Thread
+
+            try {
+                rec.startRecording()
+            } catch (_: Exception) {
+                return@Thread
+            }
+
+            val bytesPerChunk = 1280 // 40ms at 16kHz 16-bit mono
             val buf = ByteArray(bytesPerChunk)
             while (running.get()) {
                 val read = rec.read(buf, 0, buf.size)
@@ -140,7 +175,7 @@ class LiveDuplexAudioEngine(context: Context) {
                 }
 
                 val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
-                val level = computeRmsLevel(chunk, 5000.0)
+                val level = computeRmsLevel(chunk, 4200.0)
                 mainHandler.post { onMicLevel(level) }
                 onMicPcm16k(chunk)
             }
@@ -152,10 +187,11 @@ class LiveDuplexAudioEngine(context: Context) {
 
         // Thread 2: Stream 24kHz PCM native voice from Gemini Live API
         playThread = Thread {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             var speakingNow = false
             while (running.get()) {
                 val item = try {
-                    playbackQueue.poll(180, TimeUnit.MILLISECONDS)
+                    playbackQueue.poll(420, TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -179,18 +215,17 @@ class LiveDuplexAudioEngine(context: Context) {
                     mainHandler.post { onAiSpeakingCb?.invoke(true) }
                 }
 
-                val level = computeRmsLevel(pcm, 6500.0)
+                val level = computeRmsLevel(pcm, 5800.0)
                 mainHandler.post { onAiLevelCb?.invoke(level) }
 
-                // Write in ~40ms slices so barge-in interrupts instantaneously
                 var offset = 0
-                val sliceSize = 1920
+                val sliceSize = 1920 // 40ms at 24kHz 16-bit mono
                 while (offset < pcm.size && running.get() && gen == playbackGen.get()) {
                     val count = minOf(sliceSize, pcm.size - offset)
                     synchronized(trackLock) {
                         if (running.get() && gen == playbackGen.get()) {
                             try {
-                                track.write(pcm, offset, count)
+                                track.write(pcm, offset, count, AudioTrack.WRITE_BLOCKING)
                             } catch (_: Exception) {
                             }
                         }
@@ -208,6 +243,90 @@ class LiveDuplexAudioEngine(context: Context) {
         }
 
         return true
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyBestAudioRoute(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                val available = audioManager.availableCommunicationDevices
+                val ble = available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+                val sco = available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                val wired = available.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+                val speaker = available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+
+                val chosen = ble ?: sco ?: wired ?: speaker
+                if (chosen != null) {
+                    val ok = audioManager.setCommunicationDevice(chosen)
+                    val label = when (chosen.type) {
+                        AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
+                            val name = chosen.productName?.toString()?.take(14).orEmpty()
+                            if (name.isNotBlank()) "BT: $name" else "Bluetooth"
+                        }
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET -> "Headset"
+                        else -> "Speaker"
+                    }
+                    mainHandler.post { onRouteChangedCb?.invoke(label) }
+                    return ok && (chosen == ble || chosen == sco)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // Fallback for Android 8-11 (or if setCommunicationDevice was unavailable)
+        return try {
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val hasBt = outputs.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            }
+            val hasWired = outputs.any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+            when {
+                hasBt -> {
+                    audioManager.isSpeakerphoneOn = false
+                    audioManager.startBluetoothSco()
+                    audioManager.isBluetoothScoOn = true
+                    mainHandler.post { onRouteChangedCb?.invoke("Bluetooth") }
+                    true
+                }
+                hasWired -> {
+                    audioManager.isSpeakerphoneOn = false
+                    mainHandler.post { onRouteChangedCb?.invoke("Headset") }
+                    false
+                }
+                else -> {
+                    audioManager.isSpeakerphoneOn = true
+                    mainHandler.post { onRouteChangedCb?.invoke("Speaker") }
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            mainHandler.post { onRouteChangedCb?.invoke("Speaker") }
+            false
+        }
+    }
+
+    private fun requestCallAudioFocus() {
+        try {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .build()
+            focusRequest = req
+            audioManager.requestAudioFocus(req)
+        } catch (_: Exception) {
+        }
     }
 
     fun setMuted(isMuted: Boolean) {
@@ -243,6 +362,11 @@ class LiveDuplexAudioEngine(context: Context) {
         running.set(false)
         playbackGen.incrementAndGet()
         playbackQueue.clear()
+
+        try {
+            audioManager.unregisterAudioDeviceCallback(deviceCallback)
+        } catch (_: Exception) {
+        }
 
         try {
             audioRecord?.stop()
@@ -287,20 +411,21 @@ class LiveDuplexAudioEngine(context: Context) {
         }
 
         try {
-            audioManager.isSpeakerphoneOn = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.clearCommunicationDevice()
+            } else {
+                audioManager.isBluetoothScoOn = false
+                audioManager.stopBluetoothSco()
+                audioManager.isSpeakerphoneOn = false
+            }
             audioManager.mode = AudioManager.MODE_NORMAL
         } catch (_: Exception) {
         }
-    }
 
-    private fun isExternalAudioConnected(): Boolean {
-        val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        return devices.any {
-            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+        try {
+            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            focusRequest = null
+        } catch (_: Exception) {
         }
     }
 
