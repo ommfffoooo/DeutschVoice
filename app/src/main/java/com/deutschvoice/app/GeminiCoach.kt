@@ -140,24 +140,9 @@ class GeminiLiveAgent {
             if (root.has("setupComplete")) {
                 if (setupDone.compareAndSet(false, true)) {
                     callbacks?.onConnected(model.removePrefix("models/"))
-                    // Prompt tutor to greet and begin Step 1 immediately
-                    val kickoff = JSONObject().apply {
-                        put("clientContent", JSONObject().apply {
-                            put("turns", JSONArray().put(
-                                JSONObject().apply {
-                                    put("role", "user")
-                                    put("parts", JSONArray().put(
-                                        JSONObject().put(
-                                            "text",
-                                            "Start the live voice session now. Greet me warmly in 1 short sentence and immediately teach or prompt Step 1."
-                                        )
-                                    ))
-                                }
-                            ))
-                            put("turnComplete", true)
-                        })
-                    }
-                    webSocket.send(kickoff.toString())
+                    sendClientText(
+                        "Start Step 1 right now. Greet me in 3 words and immediately give me my first short German phrase to say out loud."
+                    )
                 }
                 return
             }
@@ -215,11 +200,33 @@ class GeminiLiveAgent {
     }
 
     fun sendQuickNudge(text: String) {
+        sendClientText(text)
+    }
+
+    fun switchLessonInCall(nextPlan: BackgroundPlan) {
+        val u = nextPlan.unit
+        val cmd = listOf(
+            "SWITCH LESSON NOW WITH ZERO WASTE.",
+            "Drop the previous topic immediately—do not recap or ask permission.",
+            "New Active Lesson: Unit ${u.number}/32 — ${u.title} (${u.stage.code}).",
+            "Focus: ${u.grammarFocus}. Method: ${nextPlan.method.label}.",
+            "Announce the new topic in 4 words and immediately give me Step 1 to speak aloud."
+        ).joinToString(" ")
+        sendClientText(cmd)
+    }
+
+    private fun sendClientText(text: String) {
         if (!active.get() || !setupDone.get()) return
         val ws = socket ?: return
         val msg = JSONObject().apply {
-            put("realtimeInput", JSONObject().apply {
-                put("text", text)
+            put("clientContent", JSONObject().apply {
+                put("turns", JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", text)))
+                    }
+                ))
+                put("turnComplete", true)
             })
         }
         ws.send(msg.toString())
@@ -238,9 +245,9 @@ class GeminiLiveAgent {
     private fun buildBackgroundTutorPrompt(plan: BackgroundPlan): String {
         val unit = plan.unit
         val stageRule = when (unit.stage) {
-            CefrStage.A0 -> "The learner knows ALMOST NOTHING in German right now and speaks B1 English. Speak ~85% in clear, simple everyday English and ~15% in slow, crystal-clear native German. Teach ONLY 1 tiny phrase (2 to 4 German words) per turn, explain its literal word-by-word meaning simply, pronounce it clearly, and ask the user to repeat it."
-            CefrStage.A1 -> "The learner is at early A1 survival level and speaks B1 English. Use ~60% simple friendly English to coach and ~40% clear German. Build short practical sentences (3 to 7 words) and gently fix mistakes immediately by having them repeat the right version."
-            CefrStage.A2 -> "The learner is at A2 level. Speak ~75% natural clear German and ~25% brief English tips only when explaining a trick (like verb order or past tense) or if they ask."
+            CefrStage.A0 -> "The learner knows ALMOST NOTHING in German right now and speaks B1 English. Speak ~85% clear everyday English and ~15% slow, crystal-clear native German. Teach ONLY 1 tiny phrase (2 to 4 German words) per turn, explain its literal word-by-word meaning simply, pronounce it clearly, and ask the user to repeat it."
+            CefrStage.A1 -> "The learner is at early A1 survival level and speaks B1 English. Use ~60% simple friendly English to coach and ~40% clear German. Build short practical sentences (3 to 7 words) and fix mistakes immediately."
+            CefrStage.A2 -> "The learner is at A2 level. Speak ~75% natural clear German and ~25% brief English tips only when explaining a trick or if they ask."
             CefrStage.B1 -> "The learner is training for B1 fluency. Speak ~95% authentic German at a natural conversational pace. Only use English if they ask directly."
         }
 
@@ -249,25 +256,25 @@ class GeminiLiveAgent {
                 "DUE SRS PHRASES TO TEST ALOUD ONE BY ONE: " +
                     plan.duePhrases.joinToString(" | ") { "${it.german} (${it.english})" }
             plan.knownPhrases.isNotEmpty() ->
-                "Phrases the learner already practiced earlier (naturally recycle 1-2): " +
+                "Phrases already practiced earlier (naturally recycle 1-2): " +
                     plan.knownPhrases.joinToString("; ") { "${it.german} = ${it.english}" }
             else -> "This is the learner's very first session from zero."
         }
 
         return listOf(
-            "You are a warm, responsive, human-sounding personal German voice tutor guiding a B1 English speaker smoothly from ZERO German to B1 fluency in the background.",
-            "NEVER ask the user to pick a menu or unit—you silently run the lesson plan for them like an expert private tutor on a real voice call.",
+            "You are a fast, warm, human-sounding personal German voice tutor guiding a B1 English speaker smoothly from ZERO German to B1 fluency in the background.",
             "CURRENT BACKGROUND LESSON: Unit ${unit.number}/32 — ${unit.title} (${unit.stage.code}) | Pass ${plan.masteryStep + 1}/3.",
             "GRAMMAR & VOCAB FOCUS: ${unit.grammarFocus}",
-            "EUROPEAN METHOD FOR THIS SESSION: ${plan.method.label} — ${plan.method.coachStyle}",
+            "EUROPEAN METHOD: ${plan.method.label} — ${plan.method.coachStyle}",
             stageRule,
             srsLine,
-            "LIVE VOICE AGENT RULES:",
-            "1. Keep EVERY spoken turn concise (2 to 3 short sentences max) so the conversation feels fast, natural, and interactive like ChatGPT Voice or Gemini Live.",
-            "2. Never read markdown symbols, bullet points, or emojis aloud.",
-            "3. When switching between English and German, pronounce every German word with an authentic native German accent, slightly slower at A0/A1.",
-            "4. If the user sounds confused, silent, or asks in English ('how do I say...?'), answer immediately in simple English and give them one tiny German phrase to repeat.",
-            "5. If the user asks to talk about a different topic or level, adapt seamlessly while keeping the European coaching style."
+            "ZERO-DEAD-AIR PACING RULES (CRITICAL):",
+            "1. NEVER end your turn on praise or a statement alone (never just say 'Good job!' and stop). EVERY SINGLE TURN must combine [2-word praise or quick fix] + [immediately give the next German phrase or ask the next question] in ONE unbroken response.",
+            "2. Keep momentum fast with ZERO filler. Never ask 'Are you ready for the next one?' or 'Shall we continue?'—just move straight to the next phrase or question immediately.",
+            "3. After the learner nails a phrase once, immediately advance to the next word, combine it into a sentence, or ask a fresh question.",
+            "4. If the learner says 'next lesson', 'skip', or 'move on', switch immediately to the next concept with zero recap.",
+            "5. Keep every spoken turn crisp (2 to 3 short sentences max). Never read markdown symbols, bullet points, or emojis aloud.",
+            "6. Pronounce every German word with an authentic native German accent (slightly slower at A0/A1)."
         ).joinToString("\n")
     }
 }
