@@ -30,6 +30,7 @@ class LiveDuplexAudioEngine(context: Context) {
 
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
+    private val aiSpeakingFlag = AtomicBoolean(false)
     private val playbackGen = AtomicLong(0L)
 
     private var audioRecord: AudioRecord? = null
@@ -133,7 +134,6 @@ class LiveDuplexAudioEngine(context: Context) {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            // 500ms buffer prevents stutter/crackles on mobile data
             .setBufferSizeInBytes(maxOf(minOutBuf * 4, 24000))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
@@ -142,16 +142,17 @@ class LiveDuplexAudioEngine(context: Context) {
         audioTrack = track
         playbackQueue.clear()
         muted.set(false)
+        aiSpeakingFlag.set(false)
         running.set(true)
 
         track.play()
 
-        // Thread 1: Stream 40ms 16kHz PCM chunks from mic (or Bluetooth headset mic)
+        // Thread 1: Stream 40ms 16kHz PCM chunks with Bluetooth hiss gate during AI speech
         recordThread = Thread {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             if (routedToBluetooth) {
                 try {
-                    Thread.sleep(260) // let Bluetooth SCO mic link settle
+                    Thread.sleep(260)
                 } catch (_: InterruptedException) {
                 }
             }
@@ -165,6 +166,9 @@ class LiveDuplexAudioEngine(context: Context) {
 
             val bytesPerChunk = 1280 // 40ms at 16kHz 16-bit mono
             val buf = ByteArray(bytesPerChunk)
+            val silenceChunk = ByteArray(bytesPerChunk)
+            var bargeInHoldFrames = 0
+
             while (running.get()) {
                 val read = rec.read(buf, 0, buf.size)
                 if (read <= 0) continue
@@ -175,9 +179,27 @@ class LiveDuplexAudioEngine(context: Context) {
                 }
 
                 val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
-                val level = computeRmsLevel(chunk, 4200.0)
-                mainHandler.post { onMicLevel(level) }
-                onMicPcm16k(chunk)
+                val rawRms = computeRawRms(chunk)
+                val level = ((rawRms / 4200.0).toFloat()).coerceIn(0f, 1f)
+
+                if (aiSpeakingFlag.get()) {
+                    // Suppress low-level BT hiss/echo while tutor speaks; allow real voice to interrupt
+                    if (rawRms >= 1150.0) {
+                        bargeInHoldFrames = 14
+                    }
+                    if (bargeInHoldFrames > 0) {
+                        bargeInHoldFrames--
+                        mainHandler.post { onMicLevel(level) }
+                        onMicPcm16k(chunk)
+                    } else {
+                        mainHandler.post { onMicLevel(0f) }
+                        onMicPcm16k(silenceChunk)
+                    }
+                } else {
+                    bargeInHoldFrames = 0
+                    mainHandler.post { onMicLevel(level) }
+                    onMicPcm16k(chunk)
+                }
             }
             mainHandler.post { onMicLevel(0f) }
         }.apply {
@@ -199,6 +221,7 @@ class LiveDuplexAudioEngine(context: Context) {
                 if (item == null) {
                     if (speakingNow) {
                         speakingNow = false
+                        aiSpeakingFlag.set(false)
                         mainHandler.post {
                             onAiLevelCb?.invoke(0f)
                             onAiSpeakingCb?.invoke(false)
@@ -212,10 +235,11 @@ class LiveDuplexAudioEngine(context: Context) {
 
                 if (!speakingNow) {
                     speakingNow = true
+                    aiSpeakingFlag.set(true)
                     mainHandler.post { onAiSpeakingCb?.invoke(true) }
                 }
 
-                val level = computeRmsLevel(pcm, 5800.0)
+                val level = ((computeRawRms(pcm) / 5800.0).toFloat()).coerceIn(0f, 1f)
                 mainHandler.post { onAiLevelCb?.invoke(level) }
 
                 var offset = 0
@@ -233,6 +257,7 @@ class LiveDuplexAudioEngine(context: Context) {
                     offset += count
                 }
             }
+            aiSpeakingFlag.set(false)
             mainHandler.post {
                 onAiLevelCb?.invoke(0f)
                 onAiSpeakingCb?.invoke(false)
@@ -276,7 +301,6 @@ class LiveDuplexAudioEngine(context: Context) {
             }
         }
 
-        // Fallback for Android 8-11 (or if setCommunicationDevice was unavailable)
         return try {
             val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             val hasBt = outputs.any {
@@ -341,6 +365,7 @@ class LiveDuplexAudioEngine(context: Context) {
     fun interruptPlayback() {
         playbackGen.incrementAndGet()
         playbackQueue.clear()
+        aiSpeakingFlag.set(false)
         synchronized(trackLock) {
             try {
                 audioTrack?.pause()
@@ -360,6 +385,7 @@ class LiveDuplexAudioEngine(context: Context) {
     @Suppress("DEPRECATION")
     fun stop() {
         running.set(false)
+        aiSpeakingFlag.set(false)
         playbackGen.incrementAndGet()
         playbackQueue.clear()
 
@@ -429,9 +455,9 @@ class LiveDuplexAudioEngine(context: Context) {
         }
     }
 
-    private fun computeRmsLevel(pcmBytes: ByteArray, scale: Double): Float {
+    private fun computeRawRms(pcmBytes: ByteArray): Double {
         val samples = pcmBytes.size / 2
-        if (samples <= 0) return 0f
+        if (samples <= 0) return 0.0
         var sumSq = 0.0
         var i = 0
         while (i + 1 < pcmBytes.size) {
@@ -441,7 +467,6 @@ class LiveDuplexAudioEngine(context: Context) {
             sumSq += sample * sample
             i += 2
         }
-        val rms = sqrt(sumSq / samples.toDouble())
-        return ((rms / scale).toFloat()).coerceIn(0f, 1f)
+        return sqrt(sumSq / samples.toDouble())
     }
 }
