@@ -14,7 +14,7 @@ enum class CefrStage(
 enum class TrainingMethod(val label: String, val coachStyle: String) {
     BUILDING_BLOCKS(
         "Building Blocks",
-        "Introduce 1 new/tricky word or verb pattern with its exact English meaning, test it in a named scenario, then shuffle it back up to 3 times max."
+        "Introduce 1 new/tricky word or verb pattern with its exact English meaning (1st time only), test it in a named scenario, then shuffle it back up to 2 times max."
     ),
     SHADOWING(
         "Shadowing & Accent",
@@ -22,7 +22,7 @@ enum class TrainingMethod(val label: String, val coachStyle: String) {
     ),
     MINI_STORY(
         "Mini-Story",
-        "Tell a grounded 2-sentence story using named characters and target words (explaining unfamiliar words first), then ask short scenario questions."
+        "Tell a grounded 2-sentence story using named characters and target words (explaining brand-new words on 1st appearance only), then ask short scenario questions."
     ),
     PATTERN_DRILL(
         "Pattern Reflex",
@@ -34,7 +34,7 @@ enum class TrainingMethod(val label: String, val coachStyle: String) {
     ),
     SRS_RECALL(
         "SRS Recall",
-        "Test due mastered German words inside fresh named scenarios without giving the German away first."
+        "Test due mastered German words inside fresh named scenarios without giving the German or English meaning away."
     )
 }
 
@@ -59,18 +59,18 @@ data class SrsPhrase(
     val german: String,
     val english: String,
     val independentUses: Int = 0,
-    val thirdUseAtWordCount: Int = 0,
+    val secondUseAtQuestion: Int = 0,
     val box: Int = 1,
     val nextDueMs: Long = 0L
 ) {
-    val isMastered: Boolean get() = independentUses >= 4
-    val isShortTermActive: Boolean get() = independentUses < 3
-    fun isReadyForFourthTest(currentWordCount: Int): Boolean =
-        independentUses == 3 && (currentWordCount - thirdUseAtWordCount) >= 15
-    fun isWaitingForFourthTest(currentWordCount: Int): Boolean =
-        independentUses == 3 && (currentWordCount - thirdUseAtWordCount) < 15
-    fun wordsLeftUntilFourthTest(currentWordCount: Int): Int =
-        (15 - (currentWordCount - thirdUseAtWordCount)).coerceAtLeast(0)
+    val isMastered: Boolean get() = independentUses >= 3
+    val isShortTermActive: Boolean get() = independentUses < 2
+    fun isReadyForThirdTest(currentQuestionCount: Int): Boolean =
+        independentUses == 2 && (currentQuestionCount - secondUseAtQuestion) >= 15
+    fun isWaitingForThirdTest(currentQuestionCount: Int): Boolean =
+        independentUses == 2 && (currentQuestionCount - secondUseAtQuestion) < 15
+    fun questionsLeftUntilThirdTest(currentQuestionCount: Int): Int =
+        (15 - (currentQuestionCount - secondUseAtQuestion)).coerceAtLeast(0)
     fun isDue(nowMs: Long = System.currentTimeMillis()): Boolean = isMastered && nextDueMs <= nowMs
 }
 
@@ -99,10 +99,10 @@ data class BackgroundPlan(
     val method: TrainingMethod,
     val masteryStep: Int,
     val learningWords: List<SrsPhrase>,
-    val delayedFourthTestWords: List<SrsPhrase>,
+    val delayedThirdTestWords: List<SrsPhrase>,
     val masteredWords: List<SrsPhrase>,
     val duePhrases: List<SrsPhrase>,
-    val globalWordCount: Int,
+    val globalQuestionCount: Int,
     val duolingoPosition: String,
     val checkpoint: SessionCheckpoint?,
     val isSrsSession: Boolean
@@ -154,7 +154,7 @@ object BackgroundCurriculum {
     fun pickNextPlan(
         unitRuns: Map<String, Int>,
         allPhrases: List<SrsPhrase>,
-        globalWordCount: Int,
+        globalQuestionCount: Int,
         duolingoPosition: String,
         checkpoint: SessionCheckpoint?,
         nowMs: Long = System.currentTimeMillis()
@@ -163,7 +163,7 @@ object BackgroundCurriculum {
         val runs = unitRuns[currentUnit.id] ?: 0
 
         val learningWords = allPhrases.filter { it.isShortTermActive }
-        val delayedFourthTests = allPhrases.filter { it.isReadyForFourthTest(globalWordCount) }
+        val delayedThirdTests = allPhrases.filter { it.isReadyForThirdTest(globalQuestionCount) }
         val masteredWords = allPhrases.filter { it.isMastered }
         val due = masteredWords.filter { it.isDue(nowMs) }
 
@@ -178,10 +178,10 @@ object BackgroundCurriculum {
                 method = TrainingMethod.SRS_RECALL,
                 masteryStep = runs,
                 learningWords = learningWords.take(8),
-                delayedFourthTestWords = delayedFourthTests.take(5),
+                delayedThirdTestWords = delayedThirdTests.take(5),
                 masteredWords = masteredWords.take(25),
                 duePhrases = due.take(8),
-                globalWordCount = globalWordCount,
+                globalQuestionCount = globalQuestionCount,
                 duolingoPosition = duolingoPosition,
                 checkpoint = null,
                 isSrsSession = true
@@ -203,10 +203,10 @@ object BackgroundCurriculum {
             method = method,
             masteryStep = runs,
             learningWords = learningWords.take(10),
-            delayedFourthTestWords = delayedFourthTests.take(5),
+            delayedThirdTestWords = delayedThirdTests.take(5),
             masteredWords = masteredWords.take(25),
             duePhrases = due.take(5),
-            globalWordCount = globalWordCount,
+            globalQuestionCount = globalQuestionCount,
             duolingoPosition = duolingoPosition,
             checkpoint = activeCheckpoint,
             isSrsSession = false
