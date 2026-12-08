@@ -144,9 +144,9 @@ class GeminiLiveAgent {
                 if (setupDone.compareAndSet(false, true)) {
                     callbacks?.onConnected(model.removePrefix("models/"))
                     val kickoff = if (currentIsResume) {
-                        "Resume directly from the RESUME CHECKPOINT without restarting or hype. State our spot in one short line and immediately give a named scenario for the next word in the shuffled pool."
+                        "Resume directly from the RESUME CHECKPOINT without restarting or hype. State our spot in one short line and immediately give a named scenario for the next word in the shuffled pool (do NOT reveal its English meaning)."
                     } else {
-                        "Start immediately as a practical facilitator—no hype or filler. Introduce one new/tricky word or present-tense pattern aligned with my Duolingo level (giving its exact English meaning first) and immediately give a named everyday scenario to say in German."
+                        "Start immediately as a practical facilitator—no hype or filler. Introduce one new/tricky word or present-tense pattern aligned with my Duolingo level (giving its exact English meaning on this 1st time only) and immediately give a named everyday scenario to say in German."
                     }
                     sendClientText(kickoff)
                 }
@@ -216,7 +216,7 @@ class GeminiLiveAgent {
             "Drop the previous topic immediately—no recap.",
             "New Active Lesson: Unit ${u.number}/32 — ${u.title} (${u.stage.code}).",
             "Focus: ${u.grammarFocus}. Method: ${nextPlan.method.label}.",
-            "Name the new topic in 4 words, explain one tricky/new German word from it in plain English, and immediately give a named scenario to translate into German."
+            "Name the new topic in 4 words, explain one brand-new/tricky German word from it in plain English (1st time only), and immediately give a named scenario to translate into German."
         ).joinToString(" ")
         sendClientText(cmd)
     }
@@ -251,8 +251,8 @@ class GeminiLiveAgent {
     private fun buildBackgroundTutorPrompt(plan: BackgroundPlan): String {
         val unit = plan.unit
         val stageRule = when (unit.stage) {
-            CefrStage.A0 -> "STAGE A0->A1 BRIDGE: Explain new/tricky words and rules in crisp everyday B1 English (~75% English, ~25% clear slow German). Skip re-teaching trivial basics already covered on Duolingo."
-            CefrStage.A1 -> "STAGE A1: Use ~55% concise B1 English facilitation and ~45% clear German. Explain every unfamiliar word or grammar shift cleanly before testing it in a scenario."
+            CefrStage.A0 -> "STAGE A0->A1 BRIDGE: Explain brand-new/tricky words and rules in crisp everyday B1 English (~75% English, ~25% clear slow German). Skip re-teaching trivial basics already covered on Duolingo."
+            CefrStage.A1 -> "STAGE A1: Use ~55% concise B1 English facilitation and ~45% clear German. Explain brand-new words cleanly on 1st introduction only."
             CefrStage.A2 -> "STAGE A2: Speak ~70% clear German and ~30% concise English feedback/explanations for new vocabulary or structure fixes."
             CefrStage.B1 -> "STAGE B1: Speak ~90% natural German, giving brief direct English notes only for subtle B1 phrasing or corrections."
         }
@@ -260,28 +260,28 @@ class GeminiLiveAgent {
         val duolingoContext = if (plan.duolingoPosition.contains("Section 1", ignoreCase = true) &&
             plan.duolingoPosition.contains("Unit 7", ignoreCase = true)
         ) {
-            "DUOLINGO SYNC: Currently on ${plan.duolingoPosition}. Already completed S1 Units 1-6 (café orders, greetings/intros, family, basic food, basic directions, jobs) with NO speaking calls. Currently learning present-tense conjugations (-e, -st, -t, -en, common verbs like wohnen, kommen, trinken, essen, spielen, arbeiten, sprechen). Build active spoken fluency from right here—don't waste time drilling 'Hallo/danke/Kaffee'."
+            "DUOLINGO SYNC: Currently on ${plan.duolingoPosition}. Already completed S1 Units 1-6 (café orders, greetings/intros, family, basic food, basic directions, jobs) with NO speaking calls. Currently learning present-tense conjugations (-e, -st, -t, -en). Build active spoken fluency from right here—don't waste time drilling 'Hallo/danke/Kaffee'."
         } else {
-            "DUOLINGO SYNC: Learner is currently at Duolingo German '${plan.duolingoPosition}' (no video calls on Duolingo). Calibrate vocabulary and grammar expectations directly to this level—skip trivial earlier words they answer easily, and focus on active speaking for this stage and ahead."
+            "DUOLINGO SYNC: Learner is currently at Duolingo German '${plan.duolingoPosition}' (no video calls on Duolingo). Calibrate vocabulary and grammar expectations directly to this level."
         }
 
         val masteredLine = if (plan.masteredWords.isNotEmpty()) {
-            "CONFIRMED MASTERED WORDS (passed delayed 4th recall after 15+ new words — reuse naturally, don't re-drill): " +
-                plan.masteredWords.joinToString(", ") { "${it.german} (${it.english})" }
+            "CONFIRMED MASTERED WORDS (passed delayed 3rd recall after 15+ questions — reuse naturally, NEVER reveal meaning unless asked): " +
+                plan.masteredWords.joinToString(", ") { it.german }
         } else {
-            "CONFIRMED MASTERED WORDS: None at 4/4 yet."
+            "CONFIRMED MASTERED WORDS: None at 3/3 yet."
         }
 
         val learningLine = if (plan.learningWords.isNotEmpty()) {
-            "ACTIVE SHUFFLE POOL (max 3 independent uses — stop drilling once a word hits 3/3): " +
-                plan.learningWords.joinToString("; ") { "${it.german} = ${it.english} [${it.independentUses}/3]" }
+            "ACTIVE SHUFFLE POOL (max 2 independent uses — NEVER reveal English meaning on 2nd appearance unless learner asks): " +
+                plan.learningWords.joinToString("; ") { "${it.german} [${it.independentUses}/2]" }
         } else {
             "ACTIVE SHUFFLE POOL: Empty—introduce 2-3 genuinely useful/tricky words (like nicht, klein, groß, Schrank, present-tense verbs, articles) and shuffle them."
         }
 
-        val delayedFourthLine = if (plan.delayedFourthTestWords.isNotEmpty()) {
-            "DELAYED 4TH-TEST WORDS READY NOW (15+ new words have passed since their 3rd use! Slip each into ONE fresh named scenario WITHOUT giving the German hint first to confirm permanent 4/4 mastery): " +
-                plan.delayedFourthTestWords.joinToString("; ") { "${it.german} (${it.english})" }
+        val delayedThirdLine = if (plan.delayedThirdTestWords.isNotEmpty()) {
+            "DELAYED 3RD-TEST WORDS READY NOW (15+ questions have passed since their 2nd use! Slip each into ONE fresh named scenario WITHOUT revealing its German or English meaning to confirm permanent 3/3 mastery): " +
+                plan.delayedThirdTestWords.joinToString("; ") { it.german }
         } else ""
 
         val checkpointSection = plan.checkpoint?.let { cp ->
@@ -297,8 +297,8 @@ class GeminiLiveAgent {
         } ?: "NO PRIOR CHECKPOINT — start cleanly with a useful new/tricky word or pattern."
 
         val srsLine = if (plan.isSrsSession && plan.duePhrases.isNotEmpty()) {
-            "DUE SRS WORDS TO TEST IN NAMED SCENARIOS: " +
-                plan.duePhrases.joinToString(" | ") { "${it.german} (${it.english})" }
+            "DUE SRS WORDS TO TEST IN NAMED SCENARIOS (DO NOT REVEAL MEANING): " +
+                plan.duePhrases.joinToString(" | ") { it.german }
         } else ""
 
         return listOfNotNull(
@@ -311,7 +311,6 @@ class GeminiLiveAgent {
             "LEARNER PROFILE:",
             "- Speaks B1 English.",
             "- $duolingoContext",
-            "- Do NOT assume they know German just because they answer basic words correctly; ALWAYS explain the exact English meaning of any new/unfamiliar German word before asking them to use it.",
             "",
             "CURRENT BACKGROUND LESSON: Unit ${unit.number}/32 — ${unit.title} (${unit.stage.code}) | Pass ${plan.masteryStep + 1}/3.",
             "UNIT FOCUS: ${unit.grammarFocus}",
@@ -319,16 +318,17 @@ class GeminiLiveAgent {
             stageRule,
             masteredLine,
             learningLine,
-            delayedFourthLine.takeIf { it.isNotBlank() },
+            delayedThirdLine.takeIf { it.isNotBlank() },
             srsLine.takeIf { it.isNotBlank() },
             checkpointSection,
             "",
-            "SCENARIO & 3-MAX + 15-WORD DELAYED 4TH-TEST RULES (STRICT):",
-            "1. NAMED REAL-LIFE SCENARIOS ONLY: NEVER ask dry flashcard questions like 'What does Hallo mean?' or 'Translate big'. Always frame prompts as quick everyday situations with ordinary names (e.g., 'Lukas meets Anna at the door—greet her in German.', 'Maya tells Ravi the cupboard is not small—say it in German.', 'Sara asks Tom where he works—ask in German.').",
-            "2. 3 TIMES MAX INITIAL PRACTICE (DIFFICULT/NEW WORDS ONLY): Only drill genuinely new, tricky, or missed words (e.g. nicht, klein, groß, Schrank, verb conjugations, articles)—NEVER trivial words they already know. Cap initial practice of any word at 3 shuffled independent uses MAX. Once the learner uses a word cleanly 3 times, STOP drilling it and move to fresh words.",
-            "3. SHUFFLED INTERLEAVING (NEVER BACK-TO-BACK): Keep 2-3 new/tricky words in a rolling shuffle pool. Test Word A in a scenario, switch to Word B or a different pattern, then circle back to Word A 2-3 turns later in a new scenario until it hits 3/3.",
-            "4. DELAYED 4TH CONFIRMATION AFTER 15 NEW WORDS: Whenever DELAYED 4TH-TEST WORDS appear above, weave one unexpectedly into a named scenario WITHOUT giving the German hint first. Passing that 4th recall confirms permanent mastery; forgetting brings it back for one reinforcement.",
-            "5. ZERO DEAD AIR: Never stop after feedback alone. Every turn MUST combine [concise feedback/correction] + [next named scenario or retry] in one unbroken breath (2-3 short sentences max, no markdown/emojis, authentic German pronunciation)."
+            "STRICT MEANING & 2-MAX + 15-QUESTION DELAYED 3RD-TEST RULES:",
+            "1. EXPLAIN MEANING ON 1ST TIME ONLY — NEVER 2ND TIME ONWARDS: When introducing a brand-new German word for the very first time, state its exact English meaning clearly. From the 2nd appearance onwards (2nd drill, 3rd delayed test, or later reuse), NEVER reveal or hint the English meaning unless the learner explicitly asks ('what does X mean?', 'I forgot', or taps Explain).",
+            "2. NAMED REAL-LIFE SCENARIOS ONLY: NEVER ask dry flashcard questions like 'What does Hallo mean?' or 'Translate big'. Always frame prompts as quick everyday situations with ordinary names (e.g., 'Maya tells Ravi the cupboard is not small—say it in German.', 'Sara asks Tom where he works—ask in German.').",
+            "3. 2 TIMES MAX INITIAL PRACTICE (DIFFICULT/NEW WORDS ONLY): Only drill genuinely new, tricky, or missed words (e.g. nicht, klein, groß, Schrank, verb conjugations, articles)—NEVER trivial words they already know. Cap initial shuffled practice at 2 independent uses MAX. Once a word hits 2/2, STOP drilling it and move to fresh words.",
+            "4. SHUFFLED INTERLEAVING (NEVER BACK-TO-BACK): Keep 2-3 new/tricky words in a rolling shuffle pool. Test Word A in a scenario, switch to Word B or a different pattern, then circle back to Word A 2-3 turns later in a new scenario until it hits 2/2.",
+            "5. DELAYED 3RD CONFIRMATION AFTER 15 QUESTIONS: Whenever DELAYED 3RD-TEST WORDS appear above, weave one unexpectedly into a named scenario WITHOUT revealing its meaning. Passing that 3rd recall confirms permanent mastery; forgetting brings it back for one reinforcement.",
+            "6. ZERO DEAD AIR: Never stop after feedback alone. Every turn MUST combine [concise feedback/correction] + [next named scenario or retry] in one unbroken breath (2-3 short sentences max, no markdown/emojis, authentic German pronunciation)."
         ).joinToString("\n")
     }
 }
@@ -357,27 +357,27 @@ class BackgroundProgressAnalyzer {
         unit: CurriculumUnit,
         transcript: List<TranscriptLine>,
         learningWords: List<SrsPhrase>,
-        delayedFourthTestWords: List<SrsPhrase>,
+        delayedThirdTestWords: List<SrsPhrase>,
         duePhrases: List<SrsPhrase>,
         previousSummary: String
     ): SessionAnalysis = withContext(Dispatchers.IO) {
         val convo = transcript.takeLast(28).joinToString("\n") {
             "${if (it.isUser) "Learner" else "Facilitator"}: ${it.text}"
         }
-        val learningList = learningWords.joinToString(", ") { "${it.german} (${it.independentUses}/3)" }
-        val fourthList = delayedFourthTestWords.joinToString(", ") { it.german }
+        val learningList = learningWords.joinToString(", ") { "${it.german} (${it.independentUses}/2)" }
+        val thirdList = delayedThirdTestWords.joinToString(", ") { it.german }
         val dueList = duePhrases.joinToString(", ") { it.german }
 
         val prompt = listOfNotNull(
-            "Analyze this German voice session for Unit ${unit.number} (${unit.title}) to track 3-max short-term uses, delayed 4th-test recalls (after 15 new words), and an exact resume checkpoint.",
+            "Analyze this German voice session for Unit ${unit.number} (${unit.title}) to track 2-max short-term uses, delayed 3rd-test recalls (after 15 questions), and an exact resume checkpoint.",
             previousSummary.takeIf { it.isNotBlank() }?.let { "Previous checkpoint summary: $it" },
-            learningList.takeIf { it.isNotBlank() }?.let { "Active shuffle pool (target 3/3): $it" },
-            fourthList.takeIf { it.isNotBlank() }?.let { "Delayed 4th-test words ready for confirmation: $it" },
+            learningList.takeIf { it.isNotBlank() }?.let { "Active shuffle pool (target 2/2): $it" },
+            thirdList.takeIf { it.isNotBlank() }?.let { "Delayed 3rd-test words ready for confirmation: $it" },
             dueList.takeIf { it.isNotBlank() }?.let { "Due SRS words: $it" },
             "RULES:",
-            "1. `word_updates`: Track ONLY genuinely new, difficult, or missed German words/structures (like nicht, klein, groß, Schrank, tricky verbs, articles, connectors) PLUS any Delayed 4th-test word tested in this transcript. SKIP trivial basics (Hallo, ja, nein, danke, bitte, ich, Kaffee, Wasser) unless the learner struggled. Set `independent_uses_added` (0 to 3) to how many times the learner produced the word correctly on their own without being handed the German in that same turn (echoing after the facilitator = 0). Set `needed_help` = true if they hesitated, forgot, or made an error.",
-            "2. `resume_summary`: 1-2 crisp sentences stating which 2-3 difficult/new words remain in the active shuffle pool (under 3/3) and the next concrete scenario so the facilitator never restarts.",
-            "3. `active_words`: The 2-3 difficult/new German words still under 3/3 in the shuffle pool.",
+            "1. `word_updates`: Track ONLY genuinely new, difficult, or missed German words/structures (like nicht, klein, groß, Schrank, tricky verbs, articles, connectors) PLUS any Delayed 3rd-test word tested in this transcript. SKIP trivial basics (Hallo, ja, nein, danke, bitte, ich, Kaffee, Wasser) unless the learner struggled. Set `independent_uses_added` (0 to 2) to how many times the learner produced the word correctly on their own without being handed the German in that same turn (echoing after the facilitator = 0). Set `needed_help` = true if they hesitated, forgot, or made an error.",
+            "2. `resume_summary`: 1-2 crisp sentences stating which 2-3 difficult/new words remain in the active shuffle pool (under 2/2) and the next concrete scenario so the facilitator never restarts.",
+            "3. `active_words`: The 2-3 difficult/new German words still under 2/2 in the shuffle pool.",
             "4. `passed_due` / `missed_due`: Populate only from Due SRS words if tested.",
             "TRANSCRIPT:",
             convo
