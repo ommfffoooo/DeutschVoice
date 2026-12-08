@@ -201,6 +201,7 @@ class GeminiLiveAgent {
     fun sendMicAudioChunk(pcm16k: ByteArray) {
         if (!active.get() || !setupDone.get()) return
         val ws = socket ?: return
+        if (ws.queueSize() > 65_536L) return
         val b64 = Base64.encodeToString(pcm16k, Base64.NO_WRAP)
         val msg = JSONObject().apply {
             put("realtimeInput", JSONObject().apply {
