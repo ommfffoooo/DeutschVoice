@@ -82,8 +82,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
@@ -95,6 +102,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var audioEngine: LiveDuplexAudioEngine
     private val liveAgent = GeminiLiveAgent()
     private val analyzer = BackgroundProgressAnalyzer()
+    // Survives UI disposal so closing/swiping the app still finishes saving mastery & checkpoint
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -119,7 +128,8 @@ class MainActivity : ComponentActivity() {
                     storage = storage,
                     audioEngine = audioEngine,
                     liveAgent = liveAgent,
-                    analyzer = analyzer
+                    analyzer = analyzer,
+                    persistScope = persistScope
                 )
             }
         }
@@ -166,7 +176,8 @@ fun DeutschLiveVoiceScreen(
     storage: AppStorage,
     audioEngine: LiveDuplexAudioEngine,
     liveAgent: GeminiLiveAgent,
-    analyzer: BackgroundProgressAnalyzer
+    analyzer: BackgroundProgressAnalyzer,
+    persistScope: CoroutineScope
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -180,10 +191,11 @@ fun DeutschLiveVoiceScreen(
 
     var unitRuns by remember { mutableStateOf(storage.loadUnitRuns()) }
     var srsPhrases by remember { mutableStateOf(storage.loadSrsPhrases()) }
+    var checkpoint by remember { mutableStateOf(storage.loadCheckpoint()) }
     var totalSpeakingSec by remember { mutableIntStateOf(storage.getTotalSpeakingSeconds()) }
 
     var activePlan by remember {
-        mutableStateOf(BackgroundCurriculum.pickNextPlan(unitRuns, srsPhrases))
+        mutableStateOf(BackgroundCurriculum.pickNextPlan(unitRuns, srsPhrases, checkpoint))
     }
 
     var orbState by remember { mutableStateOf(VoiceOrbState.IDLE) }
@@ -199,20 +211,19 @@ fun DeutschLiveVoiceScreen(
     var liveUserCaption by remember { mutableStateOf("") }
     var sessionSeconds by remember { mutableIntStateOf(0) }
     var spokenTurns by remember { mutableIntStateOf(0) }
+    var lastAnalyzedIndex by remember { mutableIntStateOf(0) }
 
     val sessionTranscript = remember { mutableStateListOf<TranscriptLine>() }
     val aiBuffer = remember { StringBuilder() }
     val userBuffer = remember { StringBuilder() }
 
-    // Watchdog flags to eliminate dead-air stalls after user replies
     val aiRespondingFlag = remember { AtomicBoolean(false) }
     val nudgedThisTurn = remember { AtomicBoolean(false) }
     val lastUserActivityMs = remember { AtomicLong(0L) }
 
-    // Keep idle screen synced to the latest background progress
-    LaunchedEffect(unitRuns, srsPhrases, orbState) {
+    LaunchedEffect(unitRuns, srsPhrases, checkpoint, orbState) {
         if (orbState == VoiceOrbState.IDLE) {
-            activePlan = BackgroundCurriculum.pickNextPlan(unitRuns, srsPhrases)
+            activePlan = BackgroundCurriculum.pickNextPlan(unitRuns, srsPhrases, checkpoint)
         }
     }
 
@@ -233,7 +244,7 @@ fun DeutschLiveVoiceScreen(
                 ) {
                     aiRespondingFlag.set(true)
                     liveAgent.sendQuickNudge(
-                        "The learner just replied: \"$heardSoFar\". Briefly praise or correct and immediately give the next phrase or question right now."
+                        "The learner just replied: \"$heardSoFar\". Give brief feedback and immediately continue with the next drill sentence or question."
                     )
                 }
             }
@@ -254,25 +265,81 @@ fun DeutschLiveVoiceScreen(
         }
     }
 
+    fun saveImmediateRawCheckpoint() {
+        if (sessionTranscript.isEmpty()) return
+        val existing = storage.loadCheckpoint()?.takeIf { it.unitId == activePlan.unit.id }
+        val cp = SessionCheckpoint(
+            unitId = activePlan.unit.id,
+            lastSummary = existing?.lastSummary.orEmpty(),
+            activeWords = existing?.activeWords.orEmpty(),
+            recentExchanges = sessionTranscript.takeLast(8),
+            updatedAtMs = System.currentTimeMillis()
+        )
+        storage.saveCheckpoint(cp)
+        checkpoint = cp
+    }
+
+    fun runBackgroundAnalysis(isFinal: Boolean) {
+        val newSlice = if (sessionTranscript.size > lastAnalyzedIndex) {
+            sessionTranscript.subList(lastAnalyzedIndex, sessionTranscript.size).toList()
+        } else {
+            emptyList()
+        }
+        if (apiKey.isBlank() || newSlice.size < 2) return
+        lastAnalyzedIndex = sessionTranscript.size
+
+        val snapshotPlan = activePlan
+        val snapshotRecent = sessionTranscript.takeLast(8)
+        val prevSummary = checkpoint?.takeIf { it.unitId == snapshotPlan.unit.id }?.lastSummary.orEmpty()
+
+        persistScope.launch {
+            try {
+                val analysis = analyzer.analyzeSession(
+                    apiKey = apiKey,
+                    unit = snapshotPlan.unit,
+                    transcript = newSlice,
+                    learningWords = snapshotPlan.learningWords,
+                    duePhrases = snapshotPlan.duePhrases,
+                    previousSummary = prevSummary
+                )
+                val updatedPhrases = storage.applyWordMasteryUpdate(
+                    wordUpdates = analysis.wordUpdates,
+                    passedDue = analysis.passedDue,
+                    missedDue = analysis.missedDue
+                )
+                val updatedCp = SessionCheckpoint(
+                    unitId = snapshotPlan.unit.id,
+                    lastSummary = analysis.resumeSummary.ifBlank { prevSummary },
+                    activeWords = analysis.activeWords,
+                    recentExchanges = snapshotRecent,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                storage.saveCheckpoint(updatedCp)
+                withContext(Dispatchers.Main) {
+                    srsPhrases = updatedPhrases
+                    checkpoint = updatedCp
+                    if (isFinal && orbState == VoiceOrbState.IDLE) {
+                        activePlan = BackgroundCurriculum.pickNextPlan(unitRuns, updatedPhrases, updatedCp)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun skipToNextLesson() {
         val updatedRuns = storage.completeUnitNow(activePlan.unit.id)
         unitRuns = updatedRuns
-        val nextUnit = BackgroundCurriculum.units.firstOrNull { (updatedRuns[it.id] ?: 0) < 3 }
-            ?: BackgroundCurriculum.units.last()
-        val nextPlan = BackgroundPlan(
-            unit = nextUnit,
-            method = nextUnit.firstMethod,
-            masteryStep = updatedRuns[nextUnit.id] ?: 0,
-            duePhrases = srsPhrases.filter { it.isDue() }.take(5),
-            knownPhrases = srsPhrases.take(15),
-            isSrsSession = false
-        )
+        checkpoint = null
+        val nextPlan = BackgroundCurriculum.pickNextPlan(updatedRuns, srsPhrases, null)
         activePlan = nextPlan
 
         if (orbState != VoiceOrbState.IDLE && orbState != VoiceOrbState.CONNECTING) {
             audioEngine.interruptPlayback()
             aiBuffer.clear()
             userBuffer.clear()
+            sessionTranscript.clear()
+            lastAnalyzedIndex = 0
             liveCaption = ""
             liveUserCaption = ""
             lastUserActivityMs.set(0L)
@@ -283,7 +350,7 @@ fun DeutschLiveVoiceScreen(
                 audioEngine.setMuted(false)
             }
             orbState = VoiceOrbState.LISTENING
-            statusText = "Starting Unit ${nextUnit.number}..."
+            statusText = "Starting Unit ${nextPlan.unit.number}..."
             liveAgent.switchLessonInCall(nextPlan)
         }
     }
@@ -291,9 +358,19 @@ fun DeutschLiveVoiceScreen(
     fun endLiveSession(saveInBackground: Boolean = true) {
         val elapsed = sessionSeconds
         flushBuffers()
-        val snapshotTranscript = sessionTranscript.toList()
         val snapshotTurns = spokenTurns
         val snapshotPlan = activePlan
+
+        if (saveInBackground) {
+            saveImmediateRawCheckpoint()
+            if (elapsed >= 8) {
+                totalSpeakingSec = storage.addSpeakingSeconds(elapsed)
+            }
+            if (snapshotTurns >= 6 && !snapshotPlan.isSrsSession) {
+                unitRuns = storage.incrementUnitRun(snapshotPlan.unit.id)
+            }
+            runBackgroundAnalysis(isFinal = true)
+        }
 
         liveAgent.disconnect()
         audioEngine.stop()
@@ -308,32 +385,29 @@ fun DeutschLiveVoiceScreen(
         audioRouteLabel = ""
         sessionSeconds = 0
         spokenTurns = 0
+        lastAnalyzedIndex = 0
         sessionTranscript.clear()
         liveUserCaption = ""
         statusText = "Tap to speak"
+    }
 
-        if (saveInBackground && elapsed >= 12) {
-            totalSpeakingSec = storage.addSpeakingSeconds(elapsed)
-            if (snapshotTurns >= 3 && !snapshotPlan.isSrsSession) {
-                unitRuns = storage.incrementUnitRun(snapshotPlan.unit.id)
-            }
-            if (apiKey.isNotBlank() && snapshotTranscript.size >= 3) {
-                scope.launch {
-                    try {
-                        val analysis = analyzer.analyzeSession(
-                            apiKey = apiKey,
-                            transcript = snapshotTranscript,
-                            duePhrases = snapshotPlan.duePhrases
-                        )
-                        srsPhrases = storage.applyBackgroundUpdate(
-                            newPhrases = analysis.newPhrases,
-                            passed = analysis.passedDue,
-                            missed = analysis.missedDue
-                        )
-                    } catch (_: Exception) {
-                    }
+    // Auto-save exact resume checkpoint if user switches apps or swipes app away mid-call
+    DisposableEffect(context) {
+        val owner = context as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && orbState != VoiceOrbState.IDLE) {
+                flushBuffers()
+                saveImmediateRawCheckpoint()
+                if (sessionSeconds >= 8) {
+                    totalSpeakingSec = storage.addSpeakingSeconds(sessionSeconds)
+                    sessionSeconds = 0
                 }
+                runBackgroundAnalysis(isFinal = false)
             }
+        }
+        owner?.lifecycle?.addObserver(observer)
+        onDispose {
+            owner?.lifecycle?.removeObserver(observer)
         }
     }
 
@@ -350,12 +424,13 @@ fun DeutschLiveVoiceScreen(
         sessionTranscript.clear()
         sessionSeconds = 0
         spokenTurns = 0
+        lastAnalyzedIndex = 0
         isMuted = false
         aiRespondingFlag.set(true)
         nudgedThisTurn.set(false)
         lastUserActivityMs.set(0L)
         orbState = VoiceOrbState.CONNECTING
-        statusText = "Connecting live voice..."
+        statusText = if (activePlan.checkpoint != null) "Resuming lesson..." else "Connecting live voice..."
 
         val plan = activePlan
         liveAgent.connect(
@@ -437,6 +512,7 @@ fun DeutschLiveVoiceScreen(
                         if (aiBuffer.isNotEmpty()) {
                             sessionTranscript.add(TranscriptLine(false, aiBuffer.toString().trim()))
                             aiBuffer.clear()
+                            saveImmediateRawCheckpoint()
                         }
                     }
                 }
@@ -448,11 +524,18 @@ fun DeutschLiveVoiceScreen(
                         if (finishedText.isNotEmpty()) {
                             sessionTranscript.add(TranscriptLine(false, finishedText))
                             aiBuffer.clear()
+                            saveImmediateRawCheckpoint()
                         }
-                        // If AI stopped on tiny praise without asking the next question, auto-continue once
+
+                        // Periodically analyze mastery & checkpoint every 4 user turns during a call
+                        if (spokenTurns > 0 && spokenTurns % 4 == 0) {
+                            runBackgroundAnalysis(isFinal = false)
+                        }
+
+                        // If AI stopped on short praise without giving the next question, auto-continue once
                         val lower = finishedText.lowercase()
                         val looksLikeDeadEnd = finishedText.isNotEmpty() &&
-                            finishedText.length < 42 &&
+                            finishedText.length < 45 &&
                             !finishedText.contains("?") &&
                             !lower.contains("repeat") &&
                             !lower.contains("say") &&
@@ -465,7 +548,7 @@ fun DeutschLiveVoiceScreen(
                             if (orbState == VoiceOrbState.LISTENING && userBuffer.isEmpty() && !aiRespondingFlag.get()) {
                                 aiRespondingFlag.set(true)
                                 liveAgent.sendQuickNudge(
-                                    "Do not stop after praise. Immediately give the next German phrase or question now."
+                                    "Do not stop after praise. Immediately give the next drill sentence or question for this word now."
                                 )
                             }
                         }
@@ -475,7 +558,7 @@ fun DeutschLiveVoiceScreen(
                 override fun onError(message: String) {
                     scope.launch {
                         errorBanner = message
-                        endLiveSession(saveInBackground = false)
+                        endLiveSession(saveInBackground = true)
                     }
                 }
 
@@ -666,7 +749,15 @@ fun DeutschLiveVoiceScreen(
                 Spacer(Modifier.height(6.dp))
 
                 val subLabel = if (orbState == VoiceOrbState.IDLE) {
-                    "Auto path: ${activePlan.unit.title} · ${activePlan.method.label}"
+                    val resumeWord = activePlan.checkpoint?.activeWords?.firstOrNull()
+                        ?: activePlan.learningWords.firstOrNull()?.let { "${it.german} (${it.independentUses}/4)" }
+                    if (activePlan.checkpoint != null && !resumeWord.isNullOrBlank()) {
+                        "Resume Unit ${activePlan.unit.number}: $resumeWord"
+                    } else if (activePlan.checkpoint != null) {
+                        "Resume: ${activePlan.unit.title}"
+                    } else {
+                        "Auto path: ${activePlan.unit.title} · ${activePlan.method.label}"
+                    }
                 } else {
                     val mins = sessionSeconds / 60
                     val secs = sessionSeconds % 60
@@ -725,7 +816,7 @@ fun DeutschLiveVoiceScreen(
             // Bottom Controls
             if (orbState == VoiceOrbState.IDLE) {
                 Text(
-                    "Zero → B1 German runs automatically in the background",
+                    "4× independent mastery · Auto-resumes where you stopped",
                     color = Color(0x66D4D4DA),
                     fontSize = 11.sp,
                     modifier = Modifier.padding(bottom = 14.dp)
@@ -752,13 +843,13 @@ fun DeutschLiveVoiceScreen(
 
                     OrbControlButton(
                         icon = "?",
-                        label = "Slower",
+                        label = "Explain",
                         onClick = {
                             audioEngine.interruptPlayback()
                             aiRespondingFlag.set(true)
                             nudgedThisTurn.set(true)
                             liveAgent.sendQuickNudge(
-                                "Repeat that slowly, explain it simply in English, and immediately prompt me to say it."
+                                "I don't know that word yet. Explain its exact English meaning slowly and give me an easy practice sentence with it."
                             )
                         }
                     )
@@ -837,10 +928,11 @@ fun DeutschLiveVoiceScreen(
             }
         }
 
-        // Glass Overlay: Background Zero -> B1 Progress & SRS Memory
+        // Glass Overlay: Background Zero -> B1 Progress & 4x Word Mastery Tracker
         if (showProgressSheet) {
             val masteredUnits = BackgroundCurriculum.units.count { (unitRuns[it.id] ?: 0) >= 3 }
-            val dueCount = srsPhrases.count { it.isDue() }
+            val masteredWordCount = srsPhrases.count { it.isMastered }
+            val learningWordCount = srsPhrases.count { !it.isMastered }
             GlassOverlaySheet(onDismiss = { showProgressSheet = false }) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -862,6 +954,10 @@ fun DeutschLiveVoiceScreen(
                     color = TextMain,
                     fontSize = 13.sp
                 )
+                activePlan.checkpoint?.lastSummary?.takeIf { it.isNotBlank() }?.let { sum ->
+                    Spacer(Modifier.height(4.dp))
+                    Text("Resume point: $sum", color = Color(0xFF86EFAC), fontSize = 12.sp)
+                }
                 Spacer(Modifier.height(8.dp))
                 LinearProgressIndicator(
                     progress = { (masteredUnits.toFloat() / BackgroundCurriculum.units.size.toFloat()).coerceIn(0.03f, 1f) },
@@ -875,7 +971,7 @@ fun DeutschLiveVoiceScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "${totalSpeakingSec / 60} min spoken · $masteredUnits/32 units mastered · ${srsPhrases.size} SRS words ($dueCount due)",
+                    "${totalSpeakingSec / 60} min · $masteredUnits/32 units · $learningWordCount learning · $masteredWordCount mastered (4/4)",
                     color = TextMuted,
                     fontSize = 12.sp
                 )
@@ -888,7 +984,7 @@ fun DeutschLiveVoiceScreen(
                 Spacer(Modifier.height(10.dp))
 
                 Text(
-                    "AUTO-SAVED GERMAN PHRASES (${srsPhrases.size})",
+                    "WORD MASTERY (4 INDEPENDENT USES = MASTERED)",
                     color = TextMuted,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
@@ -904,15 +1000,16 @@ fun DeutschLiveVoiceScreen(
                 ) {
                     if (srsPhrases.isEmpty()) {
                         Text(
-                            "Phrases you learn will save here automatically after your calls.",
+                            "New German words appear here with live 0/4 → 4/4 mastery tracking.",
                             color = TextMuted,
                             fontSize = 12.sp
                         )
                     } else {
-                        srsPhrases.take(30).forEach { p ->
+                        srsPhrases.take(35).forEach { p ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
                                     "${p.german} — ${p.english}",
@@ -920,7 +1017,12 @@ fun DeutschLiveVoiceScreen(
                                     fontSize = 13.sp,
                                     modifier = Modifier.weight(1f)
                                 )
-                                Text("B${p.box}", color = Color(0xFF86EFAC), fontSize = 11.sp)
+                                Text(
+                                    if (p.isMastered) "✓ 4/4" else "${p.independentUses}/4",
+                                    color = if (p.isMastered) Color(0xFF86EFAC) else WarmAmber,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }
@@ -941,6 +1043,7 @@ fun DeutschLiveVoiceScreen(
                             storage.resetProgress()
                             unitRuns = emptyMap()
                             srsPhrases = emptyList()
+                            checkpoint = null
                             totalSpeakingSec = 0
                         }
                     )
