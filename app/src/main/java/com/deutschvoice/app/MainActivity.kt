@@ -84,6 +84,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -180,8 +182,8 @@ fun DeutschLiveVoiceScreen(
     var srsPhrases by remember { mutableStateOf(storage.loadSrsPhrases()) }
     var totalSpeakingSec by remember { mutableIntStateOf(storage.getTotalSpeakingSeconds()) }
 
-    val currentPlan = remember(unitRuns, srsPhrases) {
-        BackgroundCurriculum.pickNextPlan(unitRuns, srsPhrases)
+    var activePlan by remember {
+        mutableStateOf(BackgroundCurriculum.pickNextPlan(unitRuns, srsPhrases))
     }
 
     var orbState by remember { mutableStateOf(VoiceOrbState.IDLE) }
@@ -202,6 +204,42 @@ fun DeutschLiveVoiceScreen(
     val aiBuffer = remember { StringBuilder() }
     val userBuffer = remember { StringBuilder() }
 
+    // Watchdog flags to eliminate dead-air stalls after user replies
+    val aiRespondingFlag = remember { AtomicBoolean(false) }
+    val nudgedThisTurn = remember { AtomicBoolean(false) }
+    val lastUserActivityMs = remember { AtomicLong(0L) }
+
+    // Keep idle screen synced to the latest background progress
+    LaunchedEffect(unitRuns, srsPhrases, orbState) {
+        if (orbState == VoiceOrbState.IDLE) {
+            activePlan = BackgroundCurriculum.pickNextPlan(unitRuns, srsPhrases)
+        }
+    }
+
+    // Dead-air watchdog: if user finished speaking and AI stayed silent for 2.6s, nudge automatically
+    LaunchedEffect(orbState) {
+        if (orbState == VoiceOrbState.LISTENING) {
+            while (orbState == VoiceOrbState.LISTENING) {
+                delay(400)
+                val heardSoFar = userBuffer.toString().trim()
+                val lastAt = lastUserActivityMs.get()
+                val silentFor = System.currentTimeMillis() - lastAt
+                if (
+                    heardSoFar.isNotEmpty() &&
+                    lastAt > 0L &&
+                    silentFor >= 2600L &&
+                    !aiRespondingFlag.get() &&
+                    nudgedThisTurn.compareAndSet(false, true)
+                ) {
+                    aiRespondingFlag.set(true)
+                    liveAgent.sendQuickNudge(
+                        "The learner just replied: \"$heardSoFar\". Briefly praise or correct and immediately give the next phrase or question right now."
+                    )
+                }
+            }
+        }
+    }
+
     fun flushBuffers() {
         val u = userBuffer.toString().trim()
         if (u.isNotEmpty()) {
@@ -216,16 +254,53 @@ fun DeutschLiveVoiceScreen(
         }
     }
 
+    fun skipToNextLesson() {
+        val updatedRuns = storage.completeUnitNow(activePlan.unit.id)
+        unitRuns = updatedRuns
+        val nextUnit = BackgroundCurriculum.units.firstOrNull { (updatedRuns[it.id] ?: 0) < 3 }
+            ?: BackgroundCurriculum.units.last()
+        val nextPlan = BackgroundPlan(
+            unit = nextUnit,
+            method = nextUnit.firstMethod,
+            masteryStep = updatedRuns[nextUnit.id] ?: 0,
+            duePhrases = srsPhrases.filter { it.isDue() }.take(5),
+            knownPhrases = srsPhrases.take(15),
+            isSrsSession = false
+        )
+        activePlan = nextPlan
+
+        if (orbState != VoiceOrbState.IDLE && orbState != VoiceOrbState.CONNECTING) {
+            audioEngine.interruptPlayback()
+            aiBuffer.clear()
+            userBuffer.clear()
+            liveCaption = ""
+            liveUserCaption = ""
+            lastUserActivityMs.set(0L)
+            aiRespondingFlag.set(true)
+            nudgedThisTurn.set(true)
+            if (isMuted) {
+                isMuted = false
+                audioEngine.setMuted(false)
+            }
+            orbState = VoiceOrbState.LISTENING
+            statusText = "Starting Unit ${nextUnit.number}..."
+            liveAgent.switchLessonInCall(nextPlan)
+        }
+    }
+
     fun endLiveSession(saveInBackground: Boolean = true) {
         val elapsed = sessionSeconds
         flushBuffers()
         val snapshotTranscript = sessionTranscript.toList()
         val snapshotTurns = spokenTurns
-        val snapshotPlan = currentPlan
+        val snapshotPlan = activePlan
 
         liveAgent.disconnect()
         audioEngine.stop()
 
+        aiRespondingFlag.set(false)
+        nudgedThisTurn.set(false)
+        lastUserActivityMs.set(0L)
         orbState = VoiceOrbState.IDLE
         isMuted = false
         micLevel = 0f
@@ -276,10 +351,13 @@ fun DeutschLiveVoiceScreen(
         sessionSeconds = 0
         spokenTurns = 0
         isMuted = false
+        aiRespondingFlag.set(true)
+        nudgedThisTurn.set(false)
+        lastUserActivityMs.set(0L)
         orbState = VoiceOrbState.CONNECTING
         statusText = "Connecting live voice..."
 
-        val plan = currentPlan
+        val plan = activePlan
         liveAgent.connect(
             apiKey = apiKey,
             plan = plan,
@@ -289,7 +367,12 @@ fun DeutschLiveVoiceScreen(
                         activeModelLabel = modelName
                         val audioOk = audioEngine.start(
                             onMicPcm16k = { pcm -> liveAgent.sendMicAudioChunk(pcm) },
-                            onMicLevel = { lvl -> micLevel = lvl },
+                            onMicLevel = { lvl ->
+                                micLevel = lvl
+                                if (lvl > 0.14f && userBuffer.isNotEmpty()) {
+                                    lastUserActivityMs.set(System.currentTimeMillis())
+                                }
+                            },
                             onAiLevel = { lvl -> aiLevel = lvl },
                             onAiSpeaking = { speaking ->
                                 if (orbState != VoiceOrbState.IDLE) {
@@ -320,15 +403,18 @@ fun DeutschLiveVoiceScreen(
                 }
 
                 override fun onAiAudioChunk(pcm24k: ByteArray) {
+                    aiRespondingFlag.set(true)
                     audioEngine.enqueueAiPcm24k(pcm24k)
                 }
 
                 override fun onAiTranscriptDelta(text: String) {
+                    aiRespondingFlag.set(true)
                     scope.launch {
                         if (userBuffer.isNotEmpty()) {
                             sessionTranscript.add(TranscriptLine(true, userBuffer.toString().trim()))
                             spokenTurns++
                             userBuffer.clear()
+                            lastUserActivityMs.set(0L)
                         }
                         aiBuffer.append(text)
                         liveCaption = aiBuffer.toString().trim()
@@ -336,6 +422,8 @@ fun DeutschLiveVoiceScreen(
                 }
 
                 override fun onUserTranscriptDelta(text: String) {
+                    lastUserActivityMs.set(System.currentTimeMillis())
+                    nudgedThisTurn.set(false)
                     scope.launch {
                         userBuffer.append(text)
                         liveUserCaption = userBuffer.toString().trim()
@@ -343,6 +431,7 @@ fun DeutschLiveVoiceScreen(
                 }
 
                 override fun onInterrupted() {
+                    aiRespondingFlag.set(false)
                     audioEngine.interruptPlayback()
                     scope.launch {
                         if (aiBuffer.isNotEmpty()) {
@@ -353,10 +442,32 @@ fun DeutschLiveVoiceScreen(
                 }
 
                 override fun onTurnComplete() {
+                    aiRespondingFlag.set(false)
                     scope.launch {
-                        if (aiBuffer.isNotEmpty()) {
-                            sessionTranscript.add(TranscriptLine(false, aiBuffer.toString().trim()))
+                        val finishedText = aiBuffer.toString().trim()
+                        if (finishedText.isNotEmpty()) {
+                            sessionTranscript.add(TranscriptLine(false, finishedText))
                             aiBuffer.clear()
+                        }
+                        // If AI stopped on tiny praise without asking the next question, auto-continue once
+                        val lower = finishedText.lowercase()
+                        val looksLikeDeadEnd = finishedText.isNotEmpty() &&
+                            finishedText.length < 42 &&
+                            !finishedText.contains("?") &&
+                            !lower.contains("repeat") &&
+                            !lower.contains("say") &&
+                            !lower.contains("try") &&
+                            !lower.contains("sag") &&
+                            !lower.contains("wiederhol")
+
+                        if (looksLikeDeadEnd && spokenTurns > 0 && nudgedThisTurn.compareAndSet(false, true)) {
+                            delay(900)
+                            if (orbState == VoiceOrbState.LISTENING && userBuffer.isEmpty() && !aiRespondingFlag.get()) {
+                                aiRespondingFlag.set(true)
+                                liveAgent.sendQuickNudge(
+                                    "Do not stop after praise. Immediately give the next German phrase or question now."
+                                )
+                            }
                         }
                     }
                 }
@@ -420,6 +531,7 @@ fun DeutschLiveVoiceScreen(
             }
             VoiceOrbState.SPEAKING -> {
                 audioEngine.interruptPlayback()
+                aiRespondingFlag.set(false)
                 if (isMuted) {
                     isMuted = false
                     audioEngine.setMuted(false)
@@ -458,7 +570,6 @@ fun DeutschLiveVoiceScreen(
             .fillMaxSize()
             .background(BgGraphite)
     ) {
-        // Subtle ambient graphite glow behind glass elements
         Canvas(modifier = Modifier.fillMaxSize()) {
             drawCircle(
                 brush = Brush.radialGradient(
@@ -486,10 +597,18 @@ fun DeutschLiveVoiceScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                GlassPill(
-                    label = "${currentPlan.unit.stage.code} · ${currentPlan.unit.number}/32",
-                    onClick = { showProgressSheet = true }
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    GlassPill(
+                        label = "${activePlan.unit.stage.code} · ${activePlan.unit.number}/32",
+                        onClick = { showProgressSheet = true }
+                    )
+                    if (orbState == VoiceOrbState.IDLE) {
+                        GlassPill(
+                            label = "Next ⏭",
+                            onClick = { skipToNextLesson() }
+                        )
+                    }
+                }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (audioRouteLabel.isNotBlank()) {
@@ -547,11 +666,11 @@ fun DeutschLiveVoiceScreen(
                 Spacer(Modifier.height(6.dp))
 
                 val subLabel = if (orbState == VoiceOrbState.IDLE) {
-                    "Auto path: ${currentPlan.unit.title} · ${currentPlan.method.label}"
+                    "Auto path: ${activePlan.unit.title} · ${activePlan.method.label}"
                 } else {
                     val mins = sessionSeconds / 60
                     val secs = sessionSeconds % 60
-                    "${currentPlan.unit.stage.code} ${currentPlan.method.label} · %02d:%02d".format(mins, secs)
+                    "${activePlan.unit.stage.code} · ${activePlan.unit.title} · %02d:%02d".format(mins, secs)
                 }
                 Text(
                     subLabel,
@@ -571,9 +690,8 @@ fun DeutschLiveVoiceScreen(
                     )
                 }
 
-                // Live Translucent Subtitles
                 if (showCaptions && (liveCaption.isNotBlank() || liveUserCaption.isNotBlank())) {
-                    Spacer(Modifier.height(22.dp))
+                    Spacer(Modifier.height(20.dp))
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -637,10 +755,18 @@ fun DeutschLiveVoiceScreen(
                         label = "Slower",
                         onClick = {
                             audioEngine.interruptPlayback()
+                            aiRespondingFlag.set(true)
+                            nudgedThisTurn.set(true)
                             liveAgent.sendQuickNudge(
-                                "I got lost. Please repeat that much more slowly and explain it simply in English."
+                                "Repeat that slowly, explain it simply in English, and immediately prompt me to say it."
                             )
                         }
+                    )
+
+                    OrbControlButton(
+                        icon = "⏭",
+                        label = "Next",
+                        onClick = { skipToNextLesson() }
                     )
 
                     OrbControlButton(
@@ -726,13 +852,13 @@ fun DeutschLiveVoiceScreen(
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "Stage: ${currentPlan.unit.stage.code} (${currentPlan.unit.stage.title})",
+                    "Stage: ${activePlan.unit.stage.code} (${activePlan.unit.stage.title})",
                     color = WarmAmber,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    "Active Focus: Unit ${currentPlan.unit.number} · ${currentPlan.unit.title} (${currentPlan.method.label})",
+                    "Active Focus: Unit ${activePlan.unit.number} · ${activePlan.unit.title} (${activePlan.method.label})",
                     color = TextMain,
                     fontSize = 13.sp
                 )
@@ -772,7 +898,7 @@ fun DeutschLiveVoiceScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(170.dp)
+                        .height(165.dp)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -800,15 +926,25 @@ fun DeutschLiveVoiceScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                GlassPill(
-                    label = "Reset Zero → B1 Progress",
-                    onClick = {
-                        storage.resetProgress()
-                        unitRuns = emptyMap()
-                        srsPhrases = emptyList()
-                        totalSpeakingSec = 0
-                    }
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassPill(
+                        label = "Next Unit ⏭",
+                        active = true,
+                        onClick = {
+                            skipToNextLesson()
+                            showProgressSheet = false
+                        }
+                    )
+                    GlassPill(
+                        label = "Reset Progress",
+                        onClick = {
+                            storage.resetProgress()
+                            unitRuns = emptyMap()
+                            srsPhrases = emptyList()
+                            totalSpeakingSec = 0
+                        }
+                    )
+                }
             }
         }
     }
@@ -915,13 +1051,11 @@ private fun FluidVoiceOrb(
             ),
         contentAlignment = Alignment.Center
     ) {
-        // Organic morphing liquid-wave halo behind the sphere
         Canvas(modifier = Modifier.fillMaxSize()) {
             val cx = size.width / 2f
             val cy = size.height / 2f
             val coreR = size.minDimension * 0.285f
 
-            // Soft atmospheric aura
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
@@ -936,7 +1070,6 @@ private fun FluidVoiceOrb(
                 center = Offset(cx, cy)
             )
 
-            // Expanding sonar pulse during active voice
             if (state == VoiceOrbState.SPEAKING || state == VoiceOrbState.LISTENING || state == VoiceOrbState.CONNECTING) {
                 val pulseR = coreR * (1.05f + rippleCycle * (0.62f + smoothEnergy * 0.2f))
                 val pulseAlpha = ((1f - rippleCycle) * (0.28f + smoothEnergy * 0.2f)).coerceIn(0f, 0.5f)
@@ -948,7 +1081,6 @@ private fun FluidVoiceOrb(
                 )
             }
 
-            // Liquid Blob Layer 1 (outer flowing wave)
             val wave1 = buildLiquidBlobPath(
                 cx = cx,
                 cy = cy,
@@ -977,7 +1109,6 @@ private fun FluidVoiceOrb(
                 style = Stroke(width = 1.2.dp.toPx())
             )
 
-            // Liquid Blob Layer 2 (counter-rotating inner wave)
             val wave2 = buildLiquidBlobPath(
                 cx = cx,
                 cy = cy,
@@ -1000,7 +1131,6 @@ private fun FluidVoiceOrb(
             )
         }
 
-        // Center Glass Sphere (Displays your tutor_avatar photo if uploaded)
         val sphereScale = 1f + smoothEnergy * 0.07f
         Box(
             modifier = Modifier
@@ -1033,7 +1163,6 @@ private fun FluidVoiceOrb(
                 )
             }
 
-            // Curved iPhone liquid-glass specular sheen + glowing border ring
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val r = size.minDimension / 2f
                 drawCircle(
@@ -1069,7 +1198,7 @@ private fun OrbControlButton(
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             modifier = Modifier
-                .size(62.dp)
+                .size(58.dp)
                 .clip(CircleShape)
                 .background(bg)
                 .border(
@@ -1080,7 +1209,7 @@ private fun OrbControlButton(
                 .clickable { onClick() },
             contentAlignment = Alignment.Center
         ) {
-            Text(icon, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text(icon, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(6.dp))
         Text(label, color = TextMuted, fontSize = 11.sp)
