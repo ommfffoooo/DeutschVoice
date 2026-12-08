@@ -313,9 +313,9 @@ class GeminiLiveAgent {
             "- $duolingoContext",
             "- Do NOT assume they know German just because they answer basic words correctly; ALWAYS explain the exact English meaning of any new/unfamiliar German word before asking them to use it.",
             "",
-            "CURRENT BACKGROUND LESSON: Unit ${unit.number}/32 —${unit.title} (${unit.stage.code}) | Pass${plan.masteryStep + 1}/3.",
+            "CURRENT BACKGROUND LESSON: Unit ${unit.number}/32 — ${unit.title} (${unit.stage.code}) | Pass ${plan.masteryStep + 1}/3.",
             "UNIT FOCUS: ${unit.grammarFocus}",
-            "METHOD: ${plan.method.label} —${plan.method.coachStyle}",
+            "METHOD: ${plan.method.label} — ${plan.method.coachStyle}",
             stageRule,
             masteredLine,
             learningLine,
@@ -365,3 +365,136 @@ class BackgroundProgressAnalyzer {
             "${if (it.isUser) "Learner" else "Facilitator"}: ${it.text}"
         }
         val learningList = learningWords.joinToString(", ") { "${it.german} (${it.independentUses}/3)" }
+        val fourthList = delayedFourthTestWords.joinToString(", ") { it.german }
+        val dueList = duePhrases.joinToString(", ") { it.german }
+
+        val prompt = listOfNotNull(
+            "Analyze this German voice session for Unit ${unit.number} (${unit.title}) to track 3-max short-term uses, delayed 4th-test recalls (after 15 new words), and an exact resume checkpoint.",
+            previousSummary.takeIf { it.isNotBlank() }?.let { "Previous checkpoint summary: $it" },
+            learningList.takeIf { it.isNotBlank() }?.let { "Active shuffle pool (target 3/3): $it" },
+            fourthList.takeIf { it.isNotBlank() }?.let { "Delayed 4th-test words ready for confirmation: $it" },
+            dueList.takeIf { it.isNotBlank() }?.let { "Due SRS words: $it" },
+            "RULES:",
+            "1. `word_updates`: Track ONLY genuinely new, difficult, or missed German words/structures (like nicht, klein, groß, Schrank, tricky verbs, articles, connectors) PLUS any Delayed 4th-test word tested in this transcript. SKIP trivial basics (Hallo, ja, nein, danke, bitte, ich, Kaffee, Wasser) unless the learner struggled. Set `independent_uses_added` (0 to 3) to how many times the learner produced the word correctly on their own without being handed the German in that same turn (echoing after the facilitator = 0). Set `needed_help` = true if they hesitated, forgot, or made an error.",
+            "2. `resume_summary`: 1-2 crisp sentences stating which 2-3 difficult/new words remain in the active shuffle pool (under 3/3) and the next concrete scenario so the facilitator never restarts.",
+            "3. `active_words`: The 2-3 difficult/new German words still under 3/3 in the shuffle pool.",
+            "4. `passed_due` / `missed_due`: Populate only from Due SRS words if tested.",
+            "TRANSCRIPT:",
+            convo
+        ).joinToString("\n")
+
+        val schema = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("word_updates", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().apply {
+                        put("type", "OBJECT")
+                        put("properties", JSONObject().apply {
+                            put("german", JSONObject().put("type", "STRING"))
+                            put("english", JSONObject().put("type", "STRING"))
+                            put("independent_uses_added", JSONObject().put("type", "INTEGER"))
+                            put("needed_help", JSONObject().put("type", "BOOLEAN"))
+                        })
+                        put(
+                            "required",
+                            JSONArray(listOf("german", "english", "independent_uses_added", "needed_help"))
+                        )
+                    })
+                })
+                put("resume_summary", JSONObject().put("type", "STRING"))
+                put("active_words", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().put("type", "STRING"))
+                })
+                put("passed_due", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().put("type", "STRING"))
+                })
+                put("missed_due", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().put("type", "STRING"))
+                })
+            })
+            put(
+                "required",
+                JSONArray(listOf("word_updates", "resume_summary", "active_words", "passed_due", "missed_due"))
+            )
+        }
+
+        val payload = JSONObject().apply {
+            put("contents", JSONArray().put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                }
+            ))
+            put("generationConfig", JSONObject().apply {
+                put("responseMimeType", "application/json")
+                put("responseSchema", schema)
+            })
+        }
+
+        val req = Request.Builder()
+            .url(endpoint)
+            .addHeader("x-goog-api-key", apiKey)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+
+        client.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) {
+                return@withContext SessionAnalysis(emptyList(), emptyList(), emptyList(), "", emptyList())
+            }
+            val body = res.body?.string()
+                ?: return@withContext SessionAnalysis(emptyList(), emptyList(), emptyList(), "", emptyList())
+            val raw = JSONObject(body)
+                .getJSONArray("candidates")
+                .getJSONObject(0)
+                .getJSONObject("content")
+                .getJSONArray("parts")
+                .getJSONObject(0)
+                .getString("text")
+            val obj = JSONObject(raw)
+
+            val updatesArr = obj.optJSONArray("word_updates") ?: JSONArray()
+            val updates = buildList {
+                for (i in 0 until updatesArr.length()) {
+                    val item = updatesArr.getJSONObject(i)
+                    val de = item.optString("german", "").trim()
+                    if (de.isNotEmpty()) {
+                        add(
+                            WordMasteryUpdate(
+                                german = de,
+                                english = item.optString("english", "").trim(),
+                                independentUsesAdded = item.optInt("independent_uses_added", 0),
+                                neededHelp = item.optBoolean("needed_help", false)
+                            )
+                        )
+                    }
+                }
+            }
+            val activeArr = obj.optJSONArray("active_words") ?: JSONArray()
+            val activeWords = buildList {
+                for (i in 0 until activeArr.length()) add(activeArr.optString(i).trim())
+            }.filter { it.isNotEmpty() }
+
+            val passedArr = obj.optJSONArray("passed_due") ?: JSONArray()
+            val passed = buildList {
+                for (i in 0 until passedArr.length()) add(passedArr.optString(i).trim())
+            }.filter { it.isNotEmpty() }
+
+            val missedArr = obj.optJSONArray("missed_due") ?: JSONArray()
+            val missed = buildList {
+                for (i in 0 until missedArr.length()) add(missedArr.optString(i).trim())
+            }.filter { it.isNotEmpty() }
+
+            SessionAnalysis(
+                wordUpdates = updates,
+                passedDue = passed,
+                missedDue = missed,
+                resumeSummary = obj.optString("resume_summary", "").trim(),
+                activeWords = activeWords
+            )
+        }
+    }
+}
