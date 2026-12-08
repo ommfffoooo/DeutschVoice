@@ -191,7 +191,7 @@ fun DeutschLiveVoiceScreen(
 
     var unitRuns by remember { mutableStateOf(storage.loadUnitRuns()) }
     var srsPhrases by remember { mutableStateOf(storage.loadSrsPhrases()) }
-    var globalWordCount by remember { mutableIntStateOf(storage.getGlobalWordCount()) }
+    var globalQuestionCount by remember { mutableIntStateOf(storage.getGlobalQuestionCount()) }
     var duolingoPosition by remember { mutableStateOf(storage.getDuolingoPosition()) }
     var duolingoDraft by remember { mutableStateOf(duolingoPosition) }
     var checkpoint by remember { mutableStateOf(storage.loadCheckpoint()) }
@@ -202,7 +202,7 @@ fun DeutschLiveVoiceScreen(
             BackgroundCurriculum.pickNextPlan(
                 unitRuns = unitRuns,
                 allPhrases = srsPhrases,
-                globalWordCount = globalWordCount,
+                globalQuestionCount = globalQuestionCount,
                 duolingoPosition = duolingoPosition,
                 checkpoint = checkpoint
             )
@@ -232,12 +232,12 @@ fun DeutschLiveVoiceScreen(
     val nudgedThisTurn = remember { AtomicBoolean(false) }
     val lastUserActivityMs = remember { AtomicLong(0L) }
 
-    LaunchedEffect(unitRuns, srsPhrases, globalWordCount, duolingoPosition, checkpoint, orbState) {
+    LaunchedEffect(unitRuns, srsPhrases, globalQuestionCount, duolingoPosition, checkpoint, orbState) {
         if (orbState == VoiceOrbState.IDLE) {
             activePlan = BackgroundCurriculum.pickNextPlan(
                 unitRuns = unitRuns,
                 allPhrases = srsPhrases,
-                globalWordCount = globalWordCount,
+                globalQuestionCount = globalQuestionCount,
                 duolingoPosition = duolingoPosition,
                 checkpoint = checkpoint
             )
@@ -272,6 +272,7 @@ fun DeutschLiveVoiceScreen(
         if (u.isNotEmpty()) {
             sessionTranscript.add(TranscriptLine(isUser = true, text = u))
             spokenTurns++
+            globalQuestionCount = storage.addQuestionCount(1)
             userBuffer.clear()
         }
         val a = aiBuffer.toString().trim()
@@ -306,6 +307,7 @@ fun DeutschLiveVoiceScreen(
 
         val snapshotPlan = activePlan
         val snapshotRecent = sessionTranscript.takeLast(8)
+        val snapshotQCount = globalQuestionCount
         val prevSummary = checkpoint?.takeIf { it.unitId == snapshotPlan.unit.id }?.lastSummary.orEmpty()
 
         persistScope.launch {
@@ -315,14 +317,15 @@ fun DeutschLiveVoiceScreen(
                     unit = snapshotPlan.unit,
                     transcript = newSlice,
                     learningWords = snapshotPlan.learningWords,
-                    delayedFourthTestWords = snapshotPlan.delayedFourthTestWords,
+                    delayedThirdTestWords = snapshotPlan.delayedThirdTestWords,
                     duePhrases = snapshotPlan.duePhrases,
                     previousSummary = prevSummary
                 )
-                val (updatedPhrases, updatedWordCount) = storage.applyWordMasteryUpdate(
+                val updatedPhrases = storage.applyWordMasteryUpdate(
                     wordUpdates = analysis.wordUpdates,
                     passedDue = analysis.passedDue,
-                    missedDue = analysis.missedDue
+                    missedDue = analysis.missedDue,
+                    currentQuestionCount = snapshotQCount
                 )
                 val updatedCp = SessionCheckpoint(
                     unitId = snapshotPlan.unit.id,
@@ -334,13 +337,12 @@ fun DeutschLiveVoiceScreen(
                 storage.saveCheckpoint(updatedCp)
                 withContext(Dispatchers.Main) {
                     srsPhrases = updatedPhrases
-                    globalWordCount = updatedWordCount
                     checkpoint = updatedCp
                     if (isFinal && orbState == VoiceOrbState.IDLE) {
                         activePlan = BackgroundCurriculum.pickNextPlan(
                             unitRuns = unitRuns,
                             allPhrases = updatedPhrases,
-                            globalWordCount = updatedWordCount,
+                            globalQuestionCount = globalQuestionCount,
                             duolingoPosition = duolingoPosition,
                             checkpoint = updatedCp
                         )
@@ -358,7 +360,7 @@ fun DeutschLiveVoiceScreen(
         val nextPlan = BackgroundCurriculum.pickNextPlan(
             unitRuns = updatedRuns,
             allPhrases = srsPhrases,
-            globalWordCount = globalWordCount,
+            globalQuestionCount = globalQuestionCount,
             duolingoPosition = duolingoPosition,
             checkpoint = null
         )
@@ -517,6 +519,7 @@ fun DeutschLiveVoiceScreen(
                         if (userBuffer.isNotEmpty()) {
                             sessionTranscript.add(TranscriptLine(true, userBuffer.toString().trim()))
                             spokenTurns++
+                            globalQuestionCount = storage.addQuestionCount(1)
                             userBuffer.clear()
                             lastUserActivityMs.set(0L)
                         }
@@ -779,7 +782,7 @@ fun DeutschLiveVoiceScreen(
 
                 val subLabel = if (orbState == VoiceOrbState.IDLE) {
                     val resumeWord = activePlan.checkpoint?.activeWords?.firstOrNull()
-                        ?: activePlan.learningWords.firstOrNull()?.let { "${it.german} (${it.independentUses}/3)" }
+                        ?: activePlan.learningWords.firstOrNull()?.let { "${it.german} (${it.independentUses}/2)" }
                     if (activePlan.checkpoint != null && !resumeWord.isNullOrBlank()) {
                         "Resume Unit ${activePlan.unit.number}: $resumeWord"
                     } else if (activePlan.checkpoint != null) {
@@ -844,7 +847,7 @@ fun DeutschLiveVoiceScreen(
 
             if (orbState == VoiceOrbState.IDLE) {
                 Text(
-                    "3× shuffled drill · 4th test after 15 new words",
+                    "2× shuffled drill · 3rd test after 15 questions",
                     color = Color(0x66D4D4DA),
                     fontSize = 11.sp,
                     modifier = Modifier.padding(bottom = 14.dp)
@@ -958,7 +961,7 @@ fun DeutschLiveVoiceScreen(
         if (showProgressSheet) {
             val masteredUnits = BackgroundCurriculum.units.count { (unitRuns[it.id] ?: 0) >= 3 }
             val masteredWordCount = srsPhrases.count { it.isMastered }
-            val ready4thCount = srsPhrases.count { it.isReadyForFourthTest(globalWordCount) }
+            val ready3rdCount = srsPhrases.count { it.isReadyForThirdTest(globalQuestionCount) }
             val learningWordCount = srsPhrases.count { it.isShortTermActive }
 
             GlassOverlaySheet(onDismiss = { showProgressSheet = false }) {
@@ -1043,7 +1046,7 @@ fun DeutschLiveVoiceScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "${totalSpeakingSec / 60} min · $learningWordCount active · $ready4thCount ready 4th test · $masteredWordCount mastered",
+                        "${totalSpeakingSec / 60} min · $learningWordCount active · $ready3rdCount ready 3rd test · $masteredWordCount mastered",
                         color = TextMuted,
                         fontSize = 12.sp
                     )
@@ -1056,7 +1059,7 @@ fun DeutschLiveVoiceScreen(
                     Spacer(Modifier.height(10.dp))
 
                     Text(
-                        "WORD POOL (3× MAX NOW · 4TH TEST AFTER 15 NEW WORDS)",
+                        "WORD POOL (2× MAX NOW · 3RD TEST AFTER 15 QUESTIONS)",
                         color = TextMuted,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -1072,18 +1075,18 @@ fun DeutschLiveVoiceScreen(
                     ) {
                         if (srsPhrases.isEmpty()) {
                             Text(
-                                "Difficult/new words track here: 0/3 → 3/3 → wait 15 new words → 4/4 mastered.",
+                                "Difficult/new words track here: 0/2 → 2/2 → wait 15 questions → 3/3 mastered.",
                                 color = TextMuted,
                                 fontSize = 12.sp
                             )
                         } else {
                             srsPhrases.take(35).forEach { p ->
                                 val (badgeText, badgeColor) = when {
-                                    p.isMastered -> "✓ 4/4" to Color(0xFF86EFAC)
-                                    p.isReadyForFourthTest(globalWordCount) -> "TEST 4/4" to AccentGreen
-                                    p.isWaitingForFourthTest(globalWordCount) ->
-                                        "3/4 · ${p.wordsLeftUntilFourthTest(globalWordCount)}w" to CoolCyan
-                                    else -> "${p.independentUses}/3" to WarmAmber
+                                    p.isMastered -> "✓ 3/3" to Color(0xFF86EFAC)
+                                    p.isReadyForThirdTest(globalQuestionCount) -> "TEST 3/3" to AccentGreen
+                                    p.isWaitingForThirdTest(globalQuestionCount) ->
+                                        "2/3 · ${p.questionsLeftUntilThirdTest(globalQuestionCount)}q" to CoolCyan
+                                    else -> "${p.independentUses}/2" to WarmAmber
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1122,7 +1125,7 @@ fun DeutschLiveVoiceScreen(
                                 storage.resetProgress()
                                 unitRuns = emptyMap()
                                 srsPhrases = emptyList()
-                                globalWordCount = 0
+                                globalQuestionCount = 0
                                 checkpoint = null
                                 totalSpeakingSec = 0
                             }
