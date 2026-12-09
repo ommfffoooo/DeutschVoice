@@ -24,6 +24,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
 class LiveDuplexAudioEngine(context: Context) {
+    private enum class RouteType { BT_HEADSET, BT_A2DP_SPEAKER, WIRED_HEADSET, PHONE_SPEAKER }
+
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -39,6 +41,9 @@ class LiveDuplexAudioEngine(context: Context) {
     private var audioTrack: AudioTrack? = null
     private var focusRequest: AudioFocusRequest? = null
 
+    @Volatile private var activeRoute = RouteType.PHONE_SPEAKER
+    @Volatile private var activeA2dpDevice: AudioDeviceInfo? = null
+
     private var recordThread: Thread? = null
     private var playThread: Thread? = null
     private val playbackQueue = LinkedBlockingQueue<Pair<Long, ByteArray>>()
@@ -46,15 +51,14 @@ class LiveDuplexAudioEngine(context: Context) {
 
     private var onAiLevelCb: ((Float) -> Unit)? = null
     private var onAiSpeakingCb: ((Boolean) -> Unit)? = null
-    private var onRouteChangedCb: ((String) -> Unit)? = null
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-            if (running.get()) applyBestAudioRoute()
+            if (running.get()) refreshRouteIfNeeded()
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-            if (running.get()) applyBestAudioRoute()
+            if (running.get()) refreshRouteIfNeeded()
         }
     }
 
@@ -63,21 +67,16 @@ class LiveDuplexAudioEngine(context: Context) {
         onMicPcm16k: (ByteArray) -> Unit,
         onMicLevel: (Float) -> Unit,
         onAiLevel: (Float) -> Unit,
-        onAiSpeaking: (Boolean) -> Unit,
-        onRouteChanged: (String) -> Unit
+        onAiSpeaking: (Boolean) -> Unit
     ): Boolean {
         stop()
         onAiLevelCb = onAiLevel
         onAiSpeakingCb = onAiSpeaking
-        onRouteChangedCb = onRouteChanged
 
-        requestCallAudioFocus()
-        try {
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        } catch (_: Exception) {
-        }
+        val route = applyBestAudioRoute()
+        activeRoute = route
+        requestAudioFocus(useMedia = (route == RouteType.BT_A2DP_SPEAKER))
 
-        val routedToBluetooth = applyBestAudioRoute()
         try {
             audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
         } catch (_: Exception) {
@@ -91,8 +90,15 @@ class LiveDuplexAudioEngine(context: Context) {
         )
         if (minInBuf <= 0) return false
 
+        // Use VOICE_RECOGNITION when playing to an A2DP Bluetooth speaker so Android does not hijack A2DP output
+        val micSource = if (route == RouteType.BT_A2DP_SPEAKER) {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        } else {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        }
+
         val rec = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            micSource,
             inSampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
@@ -114,45 +120,24 @@ class LiveDuplexAudioEngine(context: Context) {
             }
         }
 
-        val outSampleRate = 24000
-        val minOutBuf = AudioTrack.getMinBufferSize(
-            outSampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(outSampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(maxOf(minOutBuf * 4, 24000))
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        val track = buildAudioTrack(useMedia = (route == RouteType.BT_A2DP_SPEAKER))
 
         audioRecord = rec
-        audioTrack = track
+        synchronized(trackLock) {
+            audioTrack = track
+            track.play()
+        }
         playbackQueue.clear()
         muted.set(false)
         aiSpeakingFlag.set(false)
         running.set(true)
 
-        track.play()
-
-        // Thread 1: Stream 40ms 16kHz PCM chunks with Bluetooth hiss gate during AI speech
+        // Thread 1: Stream 40ms 16kHz PCM chunks with echo/static gate during AI speech
         recordThread = Thread {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            if (routedToBluetooth) {
+            if (route == RouteType.BT_HEADSET) {
                 try {
-                    Thread.sleep(260)
+                    Thread.sleep(280)
                 } catch (_: InterruptedException) {
                 }
             }
@@ -183,8 +168,8 @@ class LiveDuplexAudioEngine(context: Context) {
                 val level = ((rawRms / 4200.0).toFloat()).coerceIn(0f, 1f)
 
                 if (aiSpeakingFlag.get()) {
-                    // Suppress low-level BT hiss/echo while tutor speaks; allow real voice to interrupt
-                    if (rawRms >= 1150.0) {
+                    val gate = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 1550.0 else 1150.0
+                    if (rawRms >= gate) {
                         bargeInHoldFrames = 14
                     }
                     if (bargeInHoldFrames > 0) {
@@ -249,7 +234,7 @@ class LiveDuplexAudioEngine(context: Context) {
                     synchronized(trackLock) {
                         if (running.get() && gen == playbackGen.get()) {
                             try {
-                                track.write(pcm, offset, count, AudioTrack.WRITE_BLOCKING)
+                                audioTrack?.write(pcm, offset, count, AudioTrack.WRITE_BLOCKING)
                             } catch (_: Exception) {
                             }
                         }
@@ -270,79 +255,179 @@ class LiveDuplexAudioEngine(context: Context) {
         return true
     }
 
+    private fun buildAudioTrack(useMedia: Boolean): AudioTrack {
+        val outSampleRate = 24000
+        val minOutBuf = AudioTrack.getMinBufferSize(
+            outSampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val usage = if (useMedia) {
+            AudioAttributes.USAGE_MEDIA
+        } else {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION
+        }
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(usage)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(outSampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(maxOf(minOutBuf * 4, 24000))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+
+        if (useMedia) {
+            activeA2dpDevice?.let { dev ->
+                try {
+                    track.preferredDevice = dev
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return track
+    }
+
+    private fun refreshRouteIfNeeded() {
+        val prevRoute = activeRoute
+        val prevA2dpId = activeA2dpDevice?.id
+        val nextRoute = applyBestAudioRoute()
+        activeRoute = nextRoute
+
+        val needNewTrack = (prevRoute == RouteType.BT_A2DP_SPEAKER) != (nextRoute == RouteType.BT_A2DP_SPEAKER) ||
+            (nextRoute == RouteType.BT_A2DP_SPEAKER && prevA2dpId != activeA2dpDevice?.id)
+
+        if (needNewTrack) {
+            requestAudioFocus(useMedia = (nextRoute == RouteType.BT_A2DP_SPEAKER))
+            synchronized(trackLock) {
+                try {
+                    audioTrack?.stop()
+                    audioTrack?.release()
+                } catch (_: Exception) {
+                }
+                if (running.get()) {
+                    val fresh = buildAudioTrack(useMedia = (nextRoute == RouteType.BT_A2DP_SPEAKER))
+                    audioTrack = fresh
+                    fresh.play()
+                } else {
+                    audioTrack = null
+                }
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
-    private fun applyBestAudioRoute(): Boolean {
+    private fun applyBestAudioRoute(): RouteType {
+        val outputs = try {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        } catch (_: Exception) {
+            emptyArray()
+        }
+        val a2dpDevice = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+        activeA2dpDevice = a2dpDevice
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
-                val available = audioManager.availableCommunicationDevices
-                val ble = available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
-                val sco = available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
-                val wired = available.firstOrNull {
+                val commDevices = audioManager.availableCommunicationDevices
+                val ble = commDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+                val sco = commDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                val btComm = ble ?: sco
+
+                // 1. Prefer Bluetooth earbuds/headsets (full duplex audio + mic)
+                if (btComm != null) {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    if (audioManager.setCommunicationDevice(btComm)) {
+                        return RouteType.BT_HEADSET
+                    }
+                }
+
+                // 2. Next prefer Bluetooth A2DP speakers (or buds when SCO is unavailable)
+                if (a2dpDevice != null) {
+                    audioManager.clearCommunicationDevice()
+                    audioManager.mode = AudioManager.MODE_NORMAL
+                    audioManager.isSpeakerphoneOn = false
+                    return RouteType.BT_A2DP_SPEAKER
+                }
+
+                // 3. Wired / USB headset
+                val wired = commDevices.firstOrNull {
                     it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                         it.type == AudioDeviceInfo.TYPE_USB_HEADSET
                 }
-                val speaker = available.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-
-                val chosen = ble ?: sco ?: wired ?: speaker
-                if (chosen != null) {
-                    val ok = audioManager.setCommunicationDevice(chosen)
-                    val label = when (chosen.type) {
-                        AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
-                            val name = chosen.productName?.toString()?.take(14).orEmpty()
-                            if (name.isNotBlank()) "BT: $name" else "Bluetooth"
-                        }
-                        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET -> "Headset"
-                        else -> "Speaker"
-                    }
-                    mainHandler.post { onRouteChangedCb?.invoke(label) }
-                    return ok && (chosen == ble || chosen == sco)
+                if (wired != null) {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    audioManager.setCommunicationDevice(wired)
+                    return RouteType.WIRED_HEADSET
                 }
+
+                // 4. Fallback to built-in phone speaker
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                val speaker = commDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (speaker != null) {
+                    audioManager.setCommunicationDevice(speaker)
+                } else {
+                    audioManager.isSpeakerphoneOn = true
+                }
+                return RouteType.PHONE_SPEAKER
             } catch (_: Exception) {
             }
         }
 
+        // Android 8-11 fallback
         return try {
-            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            val hasBt = outputs.any {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
-            }
+            val hasSco = outputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
             val hasWired = outputs.any {
                 it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                     it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
                     it.type == AudioDeviceInfo.TYPE_USB_HEADSET
             }
             when {
-                hasBt -> {
+                hasSco -> {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                     audioManager.isSpeakerphoneOn = false
                     audioManager.startBluetoothSco()
                     audioManager.isBluetoothScoOn = true
-                    mainHandler.post { onRouteChangedCb?.invoke("Bluetooth") }
-                    true
+                    RouteType.BT_HEADSET
+                }
+                a2dpDevice != null -> {
+                    audioManager.isBluetoothScoOn = false
+                    audioManager.stopBluetoothSco()
+                    audioManager.isSpeakerphoneOn = false
+                    audioManager.mode = AudioManager.MODE_NORMAL
+                    RouteType.BT_A2DP_SPEAKER
                 }
                 hasWired -> {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                     audioManager.isSpeakerphoneOn = false
-                    mainHandler.post { onRouteChangedCb?.invoke("Headset") }
-                    false
+                    RouteType.WIRED_HEADSET
                 }
                 else -> {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                     audioManager.isSpeakerphoneOn = true
-                    mainHandler.post { onRouteChangedCb?.invoke("Speaker") }
-                    false
+                    RouteType.PHONE_SPEAKER
                 }
             }
         } catch (_: Exception) {
-            mainHandler.post { onRouteChangedCb?.invoke("Speaker") }
-            false
+            RouteType.PHONE_SPEAKER
         }
     }
 
-    private fun requestCallAudioFocus() {
+    private fun requestAudioFocus(useMedia: Boolean) {
         try {
+            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            val usage = if (useMedia) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_VOICE_COMMUNICATION
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setUsage(usage)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -453,6 +538,7 @@ class LiveDuplexAudioEngine(context: Context) {
             focusRequest = null
         } catch (_: Exception) {
         }
+        activeA2dpDevice = null
     }
 
     private fun computeRawRms(pcmBytes: ByteArray): Double {
