@@ -152,11 +152,10 @@ class AppStorage(context: Context) {
                 wasPassed -> {
                     val nextBox = (p.box + 1).coerceAtMost(5)
                     val days = when (nextBox) {
-                        1 -> 1L
-                        2 -> 3L
-                        3 -> 7L
-                        4 -> 14L
-                        else -> 30L
+                        1, 2 -> 1L
+                        3 -> 3L
+                        4 -> 7L
+                        else -> 21L
                     }
                     p.copy(independentUses = maxOf(p.independentUses, 3), box = nextBox, nextDueMs = now + days * dayMs)
                 }
@@ -194,7 +193,7 @@ class AppStorage(context: Context) {
                                 english = u.english.ifBlank { existing.english },
                                 independentUses = 3,
                                 box = 2,
-                                nextDueMs = now + 7L * dayMs
+                                nextDueMs = now + dayMs
                             )
                         } else if (u.neededHelp) {
                             // Forgot on 3rd test -> back to 1/2 for 1 clean reinforcement
