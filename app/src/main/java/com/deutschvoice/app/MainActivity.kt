@@ -213,7 +213,6 @@ fun DeutschLiveVoiceScreen(
     var isMuted by remember { mutableStateOf(false) }
     var micLevel by remember { mutableFloatStateOf(0f) }
     var aiLevel by remember { mutableFloatStateOf(0f) }
-    var audioRouteLabel by remember { mutableStateOf("") }
     var activeModelLabel by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf("Tap to speak") }
     var errorBanner by remember { mutableStateOf("") }
@@ -414,7 +413,6 @@ fun DeutschLiveVoiceScreen(
         isMuted = false
         micLevel = 0f
         aiLevel = 0f
-        audioRouteLabel = ""
         sessionSeconds = 0
         spokenTurns = 0
         lastAnalyzedIndex = 0
@@ -493,9 +491,6 @@ fun DeutschLiveVoiceScreen(
                                         else -> "Listening..."
                                     }
                                 }
-                            },
-                            onRouteChanged = { route ->
-                                scope.launch { audioRouteLabel = route }
                             }
                         )
                         if (audioOk) {
@@ -727,17 +722,6 @@ fun DeutschLiveVoiceScreen(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (audioRouteLabel.isNotBlank()) {
-                        GlassPill(
-                            label = if (audioRouteLabel.startsWith("BT") || audioRouteLabel == "Bluetooth") {
-                                "🎧 $audioRouteLabel"
-                            } else {
-                                "🔊 $audioRouteLabel"
-                            },
-                            active = audioRouteLabel.startsWith("BT") || audioRouteLabel == "Bluetooth",
-                            onClick = {}
-                        )
-                    }
                     GlassPill(
                         label = if (showCaptions) "CC" else "CC Off",
                         active = showCaptions,
