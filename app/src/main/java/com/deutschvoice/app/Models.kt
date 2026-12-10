@@ -1,5 +1,10 @@
 package com.deutschvoice.app
 
+enum class MicMode(val label: String, val pillLabel: String) {
+    TAP_TO_TALK("Tap to Talk", "Tap Talk"),
+    OPEN_MIC("Open Mic", "Open Mic")
+}
+
 enum class CefrStage(
     val code: String,
     val title: String,
@@ -41,7 +46,9 @@ enum class TrainingMethod(val label: String, val coachStyle: String) {
 enum class VoiceOrbState {
     IDLE,
     CONNECTING,
+    READY,
     LISTENING,
+    THINKING,
     SPEAKING,
     MUTED
 }
