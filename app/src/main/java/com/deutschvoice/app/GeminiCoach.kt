@@ -35,6 +35,7 @@ class GeminiLiveAgent {
     private var modelIndex = 0
     private var currentApiKey = ""
     private var currentSystemPrompt = ""
+    private var currentMicMode = MicMode.TAP_TO_TALK
     private var currentIsResume = false
     private var currentHasWarmup = false
     private var callbacks: Callbacks? = null
@@ -50,9 +51,10 @@ class GeminiLiveAgent {
         fun onClosed()
     }
 
-    fun connect(apiKey: String, plan: BackgroundPlan, listener: Callbacks) {
+    fun connect(apiKey: String, plan: BackgroundPlan, micMode: MicMode, listener: Callbacks) {
         disconnect()
         currentApiKey = apiKey.trim()
+        currentMicMode = micMode
         currentIsResume = plan.checkpoint != null &&
             (plan.checkpoint.lastSummary.isNotBlank() || plan.checkpoint.recentExchanges.isNotEmpty())
         currentHasWarmup = plan.duePhrases.isNotEmpty()
@@ -73,6 +75,17 @@ class GeminiLiveAgent {
         val request = Request.Builder().url(url).build()
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                val vadConfig = JSONObject().apply {
+                    if (currentMicMode == MicMode.TAP_TO_TALK) {
+                        put("disabled", true)
+                    } else {
+                        put("disabled", false)
+                        put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
+                        put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
+                        put("prefixPaddingMs", 300)
+                        put("silenceDurationMs", 900)
+                    }
+                }
                 val setupMsg = JSONObject().apply {
                     put("setup", JSONObject().apply {
                         put("model", model)
@@ -87,13 +100,7 @@ class GeminiLiveAgent {
                             })
                         })
                         put("realtimeInputConfig", JSONObject().apply {
-                            put("automaticActivityDetection", JSONObject().apply {
-                                put("disabled", false)
-                                put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
-                                put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-                                put("prefixPaddingMs", 300)
-                                put("silenceDurationMs", 900)
-                            })
+                            put("automaticActivityDetection", vadConfig)
                         })
                         put("systemInstruction", JSONObject().apply {
                             put("parts", JSONArray().put(JSONObject().put("text", currentSystemPrompt)))
@@ -203,6 +210,28 @@ class GeminiLiveAgent {
         }
     }
 
+    fun sendActivityStart() {
+        if (!active.get() || !setupDone.get()) return
+        val ws = socket ?: return
+        val msg = JSONObject().apply {
+            put("realtimeInput", JSONObject().apply {
+                put("activityStart", JSONObject())
+            })
+        }
+        ws.send(msg.toString())
+    }
+
+    fun sendActivityEnd() {
+        if (!active.get() || !setupDone.get()) return
+        val ws = socket ?: return
+        val msg = JSONObject().apply {
+            put("realtimeInput", JSONObject().apply {
+                put("activityEnd", JSONObject())
+            })
+        }
+        ws.send(msg.toString())
+    }
+
     fun sendMicAudioChunk(pcm16k: ByteArray) {
         if (!active.get() || !setupDone.get()) return
         val ws = socket ?: return
@@ -282,7 +311,7 @@ class GeminiLiveAgent {
         val knownLine = if (plan.masteredWords.isNotEmpty()) {
             "PROVEN KNOWN VOCABULARY (learner actually knows these): ${plan.masteredWords.joinToString(", ") { it.german }}"
         } else {
-            "PROVEN KNOWN VOCABULARY: Empty — assume the learner is starting fresh; if they know a word cleanly right away, simply accept it and move faster."
+            "PROVEN KNOWN VOCABULARY: Empty — assume the learner is starting fresh; if they know a word cleanly right away, accept it and move faster."
         }
 
         val resumeLine = plan.checkpoint?.lastSummary?.takeIf { it.isNotBlank() }?.let {
