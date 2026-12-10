@@ -32,6 +32,8 @@ class LiveDuplexAudioEngine(context: Context) {
 
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
+    private val manualCaptureMode = AtomicBoolean(true)
+    private val manualCapturing = AtomicBoolean(false)
     private val aiSpeakingFlag = AtomicBoolean(false)
     private val aiEndedAtMs = AtomicLong(0L)
     private val playbackGen = AtomicLong(0L)
@@ -70,6 +72,7 @@ class LiveDuplexAudioEngine(context: Context) {
 
     @SuppressLint("MissingPermission")
     fun start(
+        manualMode: Boolean,
         onMicPcm16k: (ByteArray) -> Unit,
         onMicLevel: (Float) -> Unit,
         onAiLevel: (Float) -> Unit,
@@ -78,6 +81,8 @@ class LiveDuplexAudioEngine(context: Context) {
         stop()
         onAiLevelCb = onAiLevel
         onAiSpeakingCb = onAiSpeaking
+        manualCaptureMode.set(manualMode)
+        manualCapturing.set(false)
 
         val route = applyBestAudioRoute()
         activeRoute = route
@@ -147,7 +152,7 @@ class LiveDuplexAudioEngine(context: Context) {
         aiEndedAtMs.set(0L)
         running.set(true)
 
-        // Thread 1: Stream 40ms 16kHz PCM with listening noise gate + post-AI echo-tail mute
+        // Thread 1: Stream 40ms 16kHz PCM chunks (Tap-to-Talk gated or Open-Mic noise-gated)
         recordThread = Thread {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             if (route == RouteType.BT_HEADSET) {
@@ -177,6 +182,21 @@ class LiveDuplexAudioEngine(context: Context) {
                 val read = rec.read(buf, 0, buf.size)
                 if (read <= 0) continue
 
+                // Mode A: Tap-to-Talk -> send zero audio unless user explicitly tapped Speak
+                if (manualCaptureMode.get()) {
+                    if (manualCapturing.get() && !muted.get()) {
+                        val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                        val rawRms = computeRawRms(chunk)
+                        val level = ((rawRms / 4200.0).toFloat()).coerceIn(0f, 1f)
+                        mainHandler.post { onMicLevel(level) }
+                        onMicPcm16k(chunk)
+                    } else {
+                        mainHandler.post { onMicLevel(0f) }
+                    }
+                    continue
+                }
+
+                // Mode B: Open Mic -> noise gate + post-AI echo-tail mute
                 if (muted.get()) {
                     bargeInConfirmFrames = 0
                     bargeInHoldFrames = 0
@@ -216,7 +236,6 @@ class LiveDuplexAudioEngine(context: Context) {
                     bargeInConfirmFrames = 0
                     bargeInHoldFrames = 0
 
-                    // Wait out room/speaker echo tail after tutor finishes speaking
                     val endedAt = aiEndedAtMs.get()
                     val tailMs = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 600L else 420L
                     val inEchoTail = endedAt > 0L && (System.currentTimeMillis() - endedAt) < tailMs
@@ -229,7 +248,6 @@ class LiveDuplexAudioEngine(context: Context) {
                         continue
                     }
 
-                    // Listening noise gate: block fan/BT hiss, require 80ms real speech, hold 720ms tail
                     val listenGate = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 440.0 else 280.0
                     if (rawRms >= listenGate) {
                         listenConfirmFrames++
@@ -319,6 +337,14 @@ class LiveDuplexAudioEngine(context: Context) {
         }
 
         return true
+    }
+
+    fun setManualCapturing(capturing: Boolean) {
+        manualCapturing.set(capturing)
+    }
+
+    fun setMuted(isMuted: Boolean) {
+        muted.set(isMuted)
     }
 
     private fun buildAudioTrack(useMedia: Boolean): AudioTrack {
@@ -416,7 +442,7 @@ class LiveDuplexAudioEngine(context: Context) {
                         it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
                 }
 
-                // 1. Prefer Bluetooth earbuds/headsets (verify SCO/BLE actually activates)
+                // 1. Prefer Bluetooth earbuds/headsets (verify SCO/BLE activates)
                 if (btComm != null && matchingBtInput != null) {
                     audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                     audioManager.isSpeakerphoneOn = false
@@ -556,10 +582,6 @@ class LiveDuplexAudioEngine(context: Context) {
         }
     }
 
-    fun setMuted(isMuted: Boolean) {
-        muted.set(isMuted)
-    }
-
     fun enqueueAiPcm24k(pcmBytes: ByteArray) {
         if (!running.get() || pcmBytes.isEmpty()) return
         playbackQueue.offer(playbackGen.get() to pcmBytes)
@@ -569,7 +591,7 @@ class LiveDuplexAudioEngine(context: Context) {
         playbackGen.incrementAndGet()
         playbackQueue.clear()
         aiSpeakingFlag.set(false)
-        aiEndedAtMs.set(0L) // allow immediate speech when user intentionally interrupts
+        aiEndedAtMs.set(0L)
         synchronized(trackLock) {
             try {
                 audioTrack?.pause()
@@ -589,6 +611,7 @@ class LiveDuplexAudioEngine(context: Context) {
     @Suppress("DEPRECATION")
     fun stop() {
         running.set(false)
+        manualCapturing.set(false)
         aiSpeakingFlag.set(false)
         aiEndedAtMs.set(0L)
         playbackGen.incrementAndGet()
