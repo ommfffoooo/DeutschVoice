@@ -14,6 +14,15 @@ class AppStorage(context: Context) {
         prefs.edit().putString("api_key", key.trim()).apply()
     }
 
+    fun getMicMode(): MicMode {
+        val raw = prefs.getString("mic_mode", MicMode.TAP_TO_TALK.name)
+        return MicMode.entries.firstOrNull { it.name == raw } ?: MicMode.TAP_TO_TALK
+    }
+
+    fun saveMicMode(mode: MicMode) {
+        prefs.edit().putString("mic_mode", mode.name).apply()
+    }
+
     fun getGlobalQuestionCount(): Int = prefs.getInt("global_question_count", 0)
 
     fun addQuestionCount(delta: Int): Int {
@@ -163,7 +172,7 @@ class AppStorage(context: Context) {
             }
         }
 
-        // 2. Apply dynamic vocabulary tracking (fast-track proven known + 2-max & 15q 3rd test)
+        // 2. Dynamic vocabulary tracking (fast-track proven known + 2-max & 15q 3rd test)
         for (u in wordUpdates) {
             val cleanDe = u.german.trim()
             if (cleanDe.isEmpty()) continue
@@ -210,7 +219,6 @@ class AppStorage(context: Context) {
                 }
             } else {
                 if (u.alreadyKnown && !u.neededHelp) {
-                    // Learner already knows this word cleanly -> add directly to Proven Known
                     list.add(
                         SrsPhrase(
                             german = cleanDe,
