@@ -33,6 +33,7 @@ class LiveDuplexAudioEngine(context: Context) {
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     private val aiSpeakingFlag = AtomicBoolean(false)
+    private val aiEndedAtMs = AtomicLong(0L)
     private val playbackGen = AtomicLong(0L)
 
     private var audioRecord: AudioRecord? = null
@@ -96,7 +97,6 @@ class LiveDuplexAudioEngine(context: Context) {
         )
         if (minInBuf <= 0) return false
 
-        // Plain MIC in A2DP mode prevents Android HAL from tearing down A2DP Bluetooth speaker playback
         val micSource = if (useA2dpMedia) {
             MediaRecorder.AudioSource.MIC
         } else {
@@ -144,9 +144,10 @@ class LiveDuplexAudioEngine(context: Context) {
         playbackQueue.clear()
         muted.set(false)
         aiSpeakingFlag.set(false)
+        aiEndedAtMs.set(0L)
         running.set(true)
 
-        // Thread 1: Stream 40ms 16kHz PCM chunks with echo/hiss gate during AI speech
+        // Thread 1: Stream 40ms 16kHz PCM with listening noise gate + post-AI echo-tail mute
         recordThread = Thread {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             if (route == RouteType.BT_HEADSET) {
@@ -166,14 +167,23 @@ class LiveDuplexAudioEngine(context: Context) {
             val bytesPerChunk = 1280 // 40ms at 16kHz 16-bit mono
             val buf = ByteArray(bytesPerChunk)
             val silenceChunk = ByteArray(bytesPerChunk)
+
+            var bargeInConfirmFrames = 0
             var bargeInHoldFrames = 0
+            var listenConfirmFrames = 0
+            var listenHoldFrames = 0
 
             while (running.get()) {
                 val read = rec.read(buf, 0, buf.size)
                 if (read <= 0) continue
 
                 if (muted.get()) {
+                    bargeInConfirmFrames = 0
+                    bargeInHoldFrames = 0
+                    listenConfirmFrames = 0
+                    listenHoldFrames = 0
                     mainHandler.post { onMicLevel(0f) }
+                    onMicPcm16k(silenceChunk)
                     continue
                 }
 
@@ -182,10 +192,18 @@ class LiveDuplexAudioEngine(context: Context) {
                 val level = ((rawRms / 4200.0).toFloat()).coerceIn(0f, 1f)
 
                 if (aiSpeakingFlag.get()) {
-                    val gate = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 1850.0 else 1150.0
-                    if (rawRms >= gate) {
-                        bargeInHoldFrames = 14
+                    listenConfirmFrames = 0
+                    listenHoldFrames = 0
+                    val bargeGate = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 1900.0 else 1200.0
+                    if (rawRms >= bargeGate) {
+                        bargeInConfirmFrames++
+                        if (bargeInConfirmFrames >= 2) {
+                            bargeInHoldFrames = 14
+                        }
+                    } else {
+                        bargeInConfirmFrames = 0
                     }
+
                     if (bargeInHoldFrames > 0) {
                         bargeInHoldFrames--
                         mainHandler.post { onMicLevel(level) }
@@ -195,9 +213,41 @@ class LiveDuplexAudioEngine(context: Context) {
                         onMicPcm16k(silenceChunk)
                     }
                 } else {
+                    bargeInConfirmFrames = 0
                     bargeInHoldFrames = 0
-                    mainHandler.post { onMicLevel(level) }
-                    onMicPcm16k(chunk)
+
+                    // Wait out room/speaker echo tail after tutor finishes speaking
+                    val endedAt = aiEndedAtMs.get()
+                    val tailMs = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 600L else 420L
+                    val inEchoTail = endedAt > 0L && (System.currentTimeMillis() - endedAt) < tailMs
+
+                    if (inEchoTail) {
+                        listenConfirmFrames = 0
+                        listenHoldFrames = 0
+                        mainHandler.post { onMicLevel(0f) }
+                        onMicPcm16k(silenceChunk)
+                        continue
+                    }
+
+                    // Listening noise gate: block fan/BT hiss, require 80ms real speech, hold 720ms tail
+                    val listenGate = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 440.0 else 280.0
+                    if (rawRms >= listenGate) {
+                        listenConfirmFrames++
+                        if (listenConfirmFrames >= 2) {
+                            listenHoldFrames = 18
+                        }
+                    } else {
+                        listenConfirmFrames = 0
+                    }
+
+                    if (listenHoldFrames > 0) {
+                        listenHoldFrames--
+                        mainHandler.post { onMicLevel(level) }
+                        onMicPcm16k(chunk)
+                    } else {
+                        mainHandler.post { onMicLevel(0f) }
+                        onMicPcm16k(silenceChunk)
+                    }
                 }
             }
             mainHandler.post { onMicLevel(0f) }
@@ -221,6 +271,7 @@ class LiveDuplexAudioEngine(context: Context) {
                     if (speakingNow) {
                         speakingNow = false
                         aiSpeakingFlag.set(false)
+                        aiEndedAtMs.set(System.currentTimeMillis())
                         mainHandler.post {
                             onAiLevelCb?.invoke(0f)
                             onAiSpeakingCb?.invoke(false)
@@ -235,6 +286,7 @@ class LiveDuplexAudioEngine(context: Context) {
                 if (!speakingNow) {
                     speakingNow = true
                     aiSpeakingFlag.set(true)
+                    aiEndedAtMs.set(0L)
                     mainHandler.post { onAiSpeakingCb?.invoke(true) }
                 }
 
@@ -359,14 +411,12 @@ class LiveDuplexAudioEngine(context: Context) {
                 val sco = commDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
                 val btComm = ble ?: sco
 
-                // Check if Bluetooth device genuinely exposes a headset mic (earbuds);
-                // pure Bluetooth speakers without a mic skip straight to A2DP Media mode.
                 val matchingBtInput = inputs.firstOrNull {
                     it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
                         it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
                 }
 
-                // 1. Prefer Bluetooth earbuds/headsets (verify SCO/BLE actually activates!)
+                // 1. Prefer Bluetooth earbuds/headsets (verify SCO/BLE actually activates)
                 if (btComm != null && matchingBtInput != null) {
                     audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                     audioManager.isSpeakerphoneOn = false
@@ -389,7 +439,6 @@ class LiveDuplexAudioEngine(context: Context) {
                             return RouteType.BT_HEADSET
                         }
                     }
-                    // SCO/BLE failed to activate -> clear cleanly so A2DP fallback works
                     audioManager.clearCommunicationDevice()
                 }
 
@@ -520,6 +569,7 @@ class LiveDuplexAudioEngine(context: Context) {
         playbackGen.incrementAndGet()
         playbackQueue.clear()
         aiSpeakingFlag.set(false)
+        aiEndedAtMs.set(0L) // allow immediate speech when user intentionally interrupts
         synchronized(trackLock) {
             try {
                 audioTrack?.pause()
@@ -540,6 +590,7 @@ class LiveDuplexAudioEngine(context: Context) {
     fun stop() {
         running.set(false)
         aiSpeakingFlag.set(false)
+        aiEndedAtMs.set(0L)
         playbackGen.incrementAndGet()
         playbackQueue.clear()
 
