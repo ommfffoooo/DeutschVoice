@@ -188,6 +188,7 @@ fun DeutschLiveVoiceScreen(
     var showKeySheet by remember { mutableStateOf(apiKey.isBlank()) }
     var showProgressSheet by remember { mutableStateOf(false) }
     var showCaptions by remember { mutableStateOf(true) }
+    var micMode by remember { mutableStateOf(storage.getMicMode()) }
 
     var unitRuns by remember { mutableStateOf(storage.loadUnitRuns()) }
     var srsPhrases by remember { mutableStateOf(storage.loadSrsPhrases()) }
@@ -211,7 +212,7 @@ fun DeutschLiveVoiceScreen(
     var micLevel by remember { mutableFloatStateOf(0f) }
     var aiLevel by remember { mutableFloatStateOf(0f) }
     var activeModelLabel by remember { mutableStateOf("") }
-    var statusText by remember { mutableStateOf("Tap to speak") }
+    var statusText by remember { mutableStateOf("Tap to start") }
     var errorBanner by remember { mutableStateOf("") }
 
     var liveCaption by remember { mutableStateOf("") }
@@ -240,10 +241,10 @@ fun DeutschLiveVoiceScreen(
         }
     }
 
-    // Strict fallback watchdog: fires ONLY after genuine spoken reply + real mic audio + 3.4s silence
-    LaunchedEffect(orbState) {
-        if (orbState == VoiceOrbState.LISTENING) {
-            while (orbState == VoiceOrbState.LISTENING) {
+    // Open-Mic-only fallback watchdog: fires ONLY after genuine spoken reply + real mic audio + 3.4s silence
+    LaunchedEffect(orbState, micMode) {
+        if (micMode == MicMode.OPEN_MIC && orbState == VoiceOrbState.LISTENING) {
+            while (micMode == MicMode.OPEN_MIC && orbState == VoiceOrbState.LISTENING) {
                 delay(450)
                 val heardSoFar = userBuffer.toString().trim()
                 val now = System.currentTimeMillis()
@@ -359,7 +360,15 @@ fun DeutschLiveVoiceScreen(
         }
     }
 
+    fun closeManualCaptureIfActive() {
+        if (micMode == MicMode.TAP_TO_TALK && orbState == VoiceOrbState.LISTENING) {
+            audioEngine.setManualCapturing(false)
+            liveAgent.sendActivityEnd()
+        }
+    }
+
     fun skipToNextLesson() {
+        closeManualCaptureIfActive()
         val updatedRuns = storage.completeUnitNow(activePlan.unit.id)
         unitRuns = updatedRuns
         checkpoint = null
@@ -387,7 +396,7 @@ fun DeutschLiveVoiceScreen(
                 isMuted = false
                 audioEngine.setMuted(false)
             }
-            orbState = VoiceOrbState.LISTENING
+            orbState = if (micMode == MicMode.TAP_TO_TALK) VoiceOrbState.THINKING else VoiceOrbState.LISTENING
             statusText = "Starting Unit ${nextPlan.unit.number}..."
             liveAgent.switchLessonInCall(nextPlan)
         }
@@ -426,7 +435,7 @@ fun DeutschLiveVoiceScreen(
         lastAnalyzedIndex = 0
         sessionTranscript.clear()
         liveUserCaption = ""
-        statusText = "Tap to speak"
+        statusText = "Tap to start"
     }
 
     DisposableEffect(context) {
@@ -448,7 +457,7 @@ fun DeutschLiveVoiceScreen(
         }
     }
 
-    fun startLiveSession() {
+    fun startLiveSession(modeToUse: MicMode = micMode) {
         if (apiKey.isBlank()) {
             showKeySheet = true
             return
@@ -468,18 +477,22 @@ fun DeutschLiveVoiceScreen(
         lastUserActivityMs.set(0L)
         lastRealMicSpeechMs.set(0L)
         orbState = VoiceOrbState.CONNECTING
-        statusText = if (activePlan.checkpoint != null) "Resuming lesson..." else "Connecting live voice..."
+        statusText = if (activePlan.checkpoint != null) "Resuming (${modeToUse.pillLabel})..." else "Connecting (${modeToUse.pillLabel})..."
 
         val plan = activePlan
+        val isTapMode = (modeToUse == MicMode.TAP_TO_TALK)
+
         liveAgent.connect(
             apiKey = apiKey,
             plan = plan,
+            micMode = modeToUse,
             listener = object : GeminiLiveAgent.Callbacks {
                 override fun onConnected(modelName: String) {
                     scope.launch {
                         activeModelLabel = modelName
                         val audioOk = withContext(Dispatchers.IO) {
                             audioEngine.start(
+                                manualMode = isTapMode,
                                 onMicPcm16k = { pcm -> liveAgent.sendMicAudioChunk(pcm) },
                                 onMicLevel = { lvl ->
                                     micLevel = lvl
@@ -493,23 +506,37 @@ fun DeutschLiveVoiceScreen(
                                 onAiLevel = { lvl -> aiLevel = lvl },
                                 onAiSpeaking = { speaking ->
                                     if (orbState != VoiceOrbState.IDLE) {
-                                        orbState = when {
-                                            speaking -> VoiceOrbState.SPEAKING
-                                            isMuted -> VoiceOrbState.MUTED
-                                            else -> VoiceOrbState.LISTENING
-                                        }
-                                        statusText = when (orbState) {
-                                            VoiceOrbState.SPEAKING -> "Speaking · interrupt anytime"
-                                            VoiceOrbState.MUTED -> "Muted"
-                                            else -> "Listening..."
+                                        if (speaking) {
+                                            if (isTapMode) audioEngine.setManualCapturing(false)
+                                            orbState = VoiceOrbState.SPEAKING
+                                            statusText = if (isTapMode) {
+                                                "Speaking · tap orb to interrupt"
+                                            } else {
+                                                "Speaking · interrupt anytime"
+                                            }
+                                        } else {
+                                            if (isTapMode) {
+                                                if (orbState != VoiceOrbState.LISTENING && orbState != VoiceOrbState.THINKING) {
+                                                    orbState = VoiceOrbState.READY
+                                                    statusText = "Tap orb to speak"
+                                                }
+                                            } else {
+                                                orbState = if (isMuted) VoiceOrbState.MUTED else VoiceOrbState.LISTENING
+                                                statusText = if (isMuted) "Muted" else "Listening..."
+                                            }
                                         }
                                     }
                                 }
                             )
                         }
                         if (audioOk) {
-                            orbState = VoiceOrbState.LISTENING
-                            statusText = "Listening..."
+                            if (isTapMode) {
+                                orbState = VoiceOrbState.THINKING
+                                statusText = "Starting..."
+                            } else {
+                                orbState = VoiceOrbState.LISTENING
+                                statusText = "Listening..."
+                            }
                         } else {
                             errorBanner = "Microphone failed to start."
                             endLiveSession(saveInBackground = false)
@@ -539,7 +566,6 @@ fun DeutschLiveVoiceScreen(
                 }
 
                 override fun onUserTranscriptDelta(text: String) {
-                    // Ignore pure punctuation/noise fragments so ghost transcripts never build up
                     if (text.none { it.isLetterOrDigit() }) return
                     lastUserActivityMs.set(System.currentTimeMillis())
                     nudgedThisTurn.set(false)
@@ -571,6 +597,11 @@ fun DeutschLiveVoiceScreen(
                             saveImmediateRawCheckpoint()
                         }
 
+                        if (isTapMode && orbState == VoiceOrbState.THINKING) {
+                            orbState = VoiceOrbState.READY
+                            statusText = "Tap orb to speak"
+                        }
+
                         if (spokenTurns > 0 && spokenTurns % 4 == 0) {
                             runBackgroundAnalysis(isFinal = false)
                         }
@@ -588,7 +619,12 @@ fun DeutschLiveVoiceScreen(
 
                         if (looksLikeDeadEnd && spokenTurns > 0 && nudgedThisTurn.compareAndSet(false, true)) {
                             delay(950)
-                            if (orbState == VoiceOrbState.LISTENING && userBuffer.isEmpty() && !aiRespondingFlag.get()) {
+                            val waitingCleanly = if (isTapMode) {
+                                orbState == VoiceOrbState.READY
+                            } else {
+                                orbState == VoiceOrbState.LISTENING
+                            }
+                            if (waitingCleanly && userBuffer.isEmpty() && !aiRespondingFlag.get()) {
                                 aiRespondingFlag.set(true)
                                 liveAgent.sendQuickNudge(
                                     "Do not stop after short confirmation. Immediately give the next named scenario in English."
@@ -616,6 +652,31 @@ fun DeutschLiveVoiceScreen(
         )
     }
 
+    fun toggleMicMode() {
+        val nextMode = if (micMode == MicMode.TAP_TO_TALK) MicMode.OPEN_MIC else MicMode.TAP_TO_TALK
+        micMode = nextMode
+        storage.saveMicMode(nextMode)
+
+        if (orbState != VoiceOrbState.IDLE && orbState != VoiceOrbState.CONNECTING) {
+            flushBuffers()
+            saveImmediateRawCheckpoint()
+            liveAgent.disconnect()
+            audioEngine.stop()
+            orbState = VoiceOrbState.CONNECTING
+            statusText = "Switching to ${nextMode.label}..."
+            scope.launch {
+                delay(300)
+                activePlan = BackgroundCurriculum.pickNextPlan(
+                    unitRuns = unitRuns,
+                    allPhrases = srsPhrases,
+                    globalQuestionCount = globalQuestionCount,
+                    checkpoint = checkpoint
+                )
+                startLiveSession(nextMode)
+            }
+        }
+    }
+
     val neededPermissions = remember {
         buildList {
             add(Manifest.permission.RECORD_AUDIO)
@@ -631,47 +692,77 @@ fun DeutschLiveVoiceScreen(
         val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (micGranted) {
-            startLiveSession()
+            startLiveSession(micMode)
         } else {
             errorBanner = "Microphone permission is required."
         }
     }
 
     fun onOrbTapped() {
-        when (orbState) {
-            VoiceOrbState.IDLE -> {
-                val micOk = ContextCompat.checkSelfPermission(
+        if (orbState == VoiceOrbState.IDLE) {
+            val micOk = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val btOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(
                     context,
-                    Manifest.permission.RECORD_AUDIO
+                    Manifest.permission.BLUETOOTH_CONNECT
                 ) == PackageManager.PERMISSION_GRANTED
-                val btOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-                    ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.BLUETOOTH_CONNECT
-                    ) == PackageManager.PERMISSION_GRANTED
-                if (micOk && btOk) {
-                    startLiveSession()
-                } else {
-                    permLauncher.launch(neededPermissions)
-                }
+            if (micOk && btOk) {
+                startLiveSession(micMode)
+            } else {
+                permLauncher.launch(neededPermissions)
             }
-            VoiceOrbState.SPEAKING -> {
-                audioEngine.interruptPlayback()
-                aiRespondingFlag.set(false)
-                if (isMuted) {
+            return
+        }
+
+        if (micMode == MicMode.TAP_TO_TALK) {
+            when (orbState) {
+                VoiceOrbState.READY, VoiceOrbState.SPEAKING, VoiceOrbState.THINKING, VoiceOrbState.MUTED -> {
+                    audioEngine.interruptPlayback()
+                    aiRespondingFlag.set(false)
+                    userBuffer.clear()
+                    liveUserCaption = ""
                     isMuted = false
                     audioEngine.setMuted(false)
+                    liveAgent.sendActivityStart()
+                    audioEngine.setManualCapturing(true)
+                    orbState = VoiceOrbState.LISTENING
+                    statusText = "Listening — tap orb to send"
                 }
-                orbState = VoiceOrbState.LISTENING
-                statusText = "Listening..."
+                VoiceOrbState.LISTENING -> {
+                    audioEngine.setManualCapturing(false)
+                    orbState = VoiceOrbState.THINKING
+                    statusText = "Thinking..."
+                    aiRespondingFlag.set(true)
+                    scope.launch {
+                        delay(80)
+                        liveAgent.sendActivityEnd()
+                    }
+                }
+                else -> {}
             }
-            VoiceOrbState.MUTED -> {
-                isMuted = false
-                audioEngine.setMuted(false)
-                orbState = VoiceOrbState.LISTENING
-                statusText = "Listening..."
+        } else {
+            when (orbState) {
+                VoiceOrbState.SPEAKING -> {
+                    audioEngine.interruptPlayback()
+                    aiRespondingFlag.set(false)
+                    if (isMuted) {
+                        isMuted = false
+                        audioEngine.setMuted(false)
+                    }
+                    orbState = VoiceOrbState.LISTENING
+                    statusText = "Listening..."
+                }
+                VoiceOrbState.MUTED -> {
+                    isMuted = false
+                    audioEngine.setMuted(false)
+                    orbState = VoiceOrbState.LISTENING
+                    statusText = "Listening..."
+                }
+                else -> {}
             }
-            else -> {}
         }
     }
 
@@ -737,6 +828,11 @@ fun DeutschLiveVoiceScreen(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     GlassPill(
+                        label = micMode.pillLabel,
+                        active = true,
+                        onClick = { toggleMicMode() }
+                    )
+                    GlassPill(
                         label = if (showCaptions) "CC" else "CC Off",
                         active = showCaptions,
                         onClick = { showCaptions = !showCaptions }
@@ -771,7 +867,11 @@ fun DeutschLiveVoiceScreen(
 
                 Text(
                     statusText,
-                    color = if (orbState == VoiceOrbState.LISTENING) Color(0xFF86EFAC) else TextMain,
+                    color = when (orbState) {
+                        VoiceOrbState.LISTENING -> Color(0xFF86EFAC)
+                        VoiceOrbState.READY -> WarmAmber
+                        else -> TextMain
+                    },
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -846,7 +946,7 @@ fun DeutschLiveVoiceScreen(
 
             if (orbState == VoiceOrbState.IDLE) {
                 Text(
-                    "Adapts to your proven vocabulary · Zero → B1",
+                    "Mode: ${micMode.label} (tap top pill to switch) · Zero → B1",
                     color = Color(0x66D4D4DA),
                     fontSize = 11.sp,
                     modifier = Modifier.padding(bottom = 14.dp)
@@ -859,25 +959,41 @@ fun DeutschLiveVoiceScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    OrbControlButton(
-                        icon = if (isMuted) "🔇" else "🎤",
-                        label = if (isMuted) "Unmute" else "Mute",
-                        active = isMuted,
-                        onClick = {
-                            isMuted = !isMuted
-                            audioEngine.setMuted(isMuted)
-                            orbState = if (isMuted) VoiceOrbState.MUTED else VoiceOrbState.LISTENING
-                            statusText = if (isMuted) "Muted" else "Listening..."
-                        }
-                    )
+                    if (micMode == MicMode.TAP_TO_TALK) {
+                        val isTalkingNow = orbState == VoiceOrbState.LISTENING
+                        OrbControlButton(
+                            icon = if (isTalkingNow) "✓" else "🎤",
+                            label = if (isTalkingNow) "Send" else "Speak",
+                            active = isTalkingNow,
+                            containerColor = if (isTalkingNow) AccentGreen else null,
+                            onClick = { onOrbTapped() }
+                        )
+                    } else {
+                        OrbControlButton(
+                            icon = if (isMuted) "🔇" else "🎤",
+                            label = if (isMuted) "Unmute" else "Mute",
+                            active = isMuted,
+                            onClick = {
+                                isMuted = !isMuted
+                                audioEngine.setMuted(isMuted)
+                                orbState = if (isMuted) VoiceOrbState.MUTED else VoiceOrbState.LISTENING
+                                statusText = if (isMuted) "Muted" else "Listening..."
+                            }
+                        )
+                    }
 
                     OrbControlButton(
                         icon = "?",
                         label = "Explain",
                         onClick = {
+                            closeManualCaptureIfActive()
                             audioEngine.interruptPlayback()
                             aiRespondingFlag.set(true)
                             nudgedThisTurn.set(true)
+                            if (micMode == MicMode.TAP_TO_TALK) {
+                                orbState = VoiceOrbState.THINKING
+                                statusText = "Explaining..."
+                            }
                             liveAgent.sendQuickNudge(
                                 "Explain the exact English meaning of that word briefly, then give me one quick try."
                             )
@@ -1160,8 +1276,9 @@ private fun FluidVoiceOrb(
 
     val targetEnergy = when (state) {
         VoiceOrbState.SPEAKING -> (0.28f + aiLevel * 0.95f).coerceIn(0f, 1.25f)
-        VoiceOrbState.LISTENING -> (0.14f + micLevel * 1.05f).coerceIn(0f, 1.25f)
-        VoiceOrbState.CONNECTING -> 0.35f
+        VoiceOrbState.LISTENING -> (0.18f + micLevel * 1.05f).coerceIn(0f, 1.25f)
+        VoiceOrbState.CONNECTING, VoiceOrbState.THINKING -> 0.32f
+        VoiceOrbState.READY -> 0.14f
         VoiceOrbState.IDLE -> 0.08f
         VoiceOrbState.MUTED -> 0.02f
     }
@@ -1175,14 +1292,16 @@ private fun FluidVoiceOrb(
     val primaryTint = when (state) {
         VoiceOrbState.SPEAKING -> Color(0xFFE0F2FE)
         VoiceOrbState.LISTENING -> Color(0xFF86EFAC)
-        VoiceOrbState.CONNECTING -> Color(0xFFD4D4D8)
+        VoiceOrbState.READY -> WarmAmber
+        VoiceOrbState.CONNECTING, VoiceOrbState.THINKING -> Color(0xFFD4D4D8)
         VoiceOrbState.MUTED -> Color(0xFF71717A)
         VoiceOrbState.IDLE -> Color(0xFFE4E4E7)
     }
     val secondaryTint = when (state) {
         VoiceOrbState.SPEAKING -> Color(0xFF93C5FD)
         VoiceOrbState.LISTENING -> Color(0xFF34D399)
-        VoiceOrbState.CONNECTING -> Color(0xFFA1A1AA)
+        VoiceOrbState.READY -> Color(0xFFFDBA74)
+        VoiceOrbState.CONNECTING, VoiceOrbState.THINKING -> Color(0xFFA1A1AA)
         VoiceOrbState.MUTED -> Color(0xFF52525B)
         VoiceOrbState.IDLE -> Color(0xFFA1A1AA)
     }
@@ -1241,7 +1360,9 @@ private fun FluidVoiceOrb(
                 center = Offset(cx, cy)
             )
 
-            if (state == VoiceOrbState.SPEAKING || state == VoiceOrbState.LISTENING || state == VoiceOrbState.CONNECTING) {
+            if (state == VoiceOrbState.SPEAKING || state == VoiceOrbState.LISTENING ||
+                state == VoiceOrbState.CONNECTING || state == VoiceOrbState.THINKING
+            ) {
                 val pulseR = coreR * (1.05f + rippleCycle * (0.62f + smoothEnergy * 0.2f))
                 val pulseAlpha = ((1f - rippleCycle) * (0.28f + smoothEnergy * 0.2f)).coerceIn(0f, 0.5f)
                 drawCircle(
@@ -1325,9 +1446,9 @@ private fun FluidVoiceOrb(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
-            } else if (state == VoiceOrbState.IDLE) {
+            } else if (state == VoiceOrbState.IDLE || state == VoiceOrbState.READY) {
                 Text(
-                    "Tap",
+                    if (state == VoiceOrbState.READY) "Speak" else "Tap",
                     color = Color(0xCCFFFFFF),
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Medium
@@ -1399,7 +1520,7 @@ private fun GlassPill(
             .background(if (active) Color(0x33FFFFFF) else Color(0x18FFFFFF))
             .border(1.dp, if (active) GlassBorderStrong else GlassBorder, CircleShape)
             .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 7.dp)
+            .padding(horizontal = 11.dp, vertical = 7.dp)
     ) {
         Text(label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     }
