@@ -192,8 +192,6 @@ fun DeutschLiveVoiceScreen(
     var unitRuns by remember { mutableStateOf(storage.loadUnitRuns()) }
     var srsPhrases by remember { mutableStateOf(storage.loadSrsPhrases()) }
     var globalQuestionCount by remember { mutableIntStateOf(storage.getGlobalQuestionCount()) }
-    var duolingoPosition by remember { mutableStateOf(storage.getDuolingoPosition()) }
-    var duolingoDraft by remember { mutableStateOf(duolingoPosition) }
     var checkpoint by remember { mutableStateOf(storage.loadCheckpoint()) }
     var totalSpeakingSec by remember { mutableIntStateOf(storage.getTotalSpeakingSeconds()) }
 
@@ -203,7 +201,6 @@ fun DeutschLiveVoiceScreen(
                 unitRuns = unitRuns,
                 allPhrases = srsPhrases,
                 globalQuestionCount = globalQuestionCount,
-                duolingoPosition = duolingoPosition,
                 checkpoint = checkpoint
             )
         )
@@ -230,36 +227,43 @@ fun DeutschLiveVoiceScreen(
     val aiRespondingFlag = remember { AtomicBoolean(false) }
     val nudgedThisTurn = remember { AtomicBoolean(false) }
     val lastUserActivityMs = remember { AtomicLong(0L) }
+    val lastRealMicSpeechMs = remember { AtomicLong(0L) }
 
-    LaunchedEffect(unitRuns, srsPhrases, globalQuestionCount, duolingoPosition, checkpoint, orbState) {
+    LaunchedEffect(unitRuns, srsPhrases, globalQuestionCount, checkpoint, orbState) {
         if (orbState == VoiceOrbState.IDLE) {
             activePlan = BackgroundCurriculum.pickNextPlan(
                 unitRuns = unitRuns,
                 allPhrases = srsPhrases,
                 globalQuestionCount = globalQuestionCount,
-                duolingoPosition = duolingoPosition,
                 checkpoint = checkpoint
             )
         }
     }
 
+    // Strict fallback watchdog: fires ONLY after genuine spoken reply + real mic audio + 3.4s silence
     LaunchedEffect(orbState) {
         if (orbState == VoiceOrbState.LISTENING) {
             while (orbState == VoiceOrbState.LISTENING) {
-                delay(400)
+                delay(450)
                 val heardSoFar = userBuffer.toString().trim()
-                val lastAt = lastUserActivityMs.get()
-                val silentFor = System.currentTimeMillis() - lastAt
+                val now = System.currentTimeMillis()
+                val lastTransAt = lastUserActivityMs.get()
+                val lastMicAt = lastRealMicSpeechMs.get()
+                val silentSinceText = now - lastTransAt
+                val recentRealSpeech = lastMicAt > 0L && (now - lastMicAt) <= 9000L
+
                 if (
-                    heardSoFar.isNotEmpty() &&
-                    lastAt > 0L &&
-                    silentFor >= 2600L &&
+                    heardSoFar.length >= 4 &&
+                    heardSoFar.any { it.isLetter() } &&
+                    lastTransAt > 0L &&
+                    recentRealSpeech &&
+                    silentSinceText >= 3400L &&
                     !aiRespondingFlag.get() &&
                     nudgedThisTurn.compareAndSet(false, true)
                 ) {
                     aiRespondingFlag.set(true)
                     liveAgent.sendQuickNudge(
-                        "The learner just replied: \"$heardSoFar\". Give crisp facilitator feedback and immediately move to the next fresh prompt without translating your German sentence."
+                        "The learner replied: \"$heardSoFar\". Check for any English words inside German, give crisp English feedback, and immediately give the next prompt."
                     )
                 }
             }
@@ -268,12 +272,12 @@ fun DeutschLiveVoiceScreen(
 
     fun flushBuffers() {
         val u = userBuffer.toString().trim()
-        if (u.isNotEmpty()) {
+        if (u.length >= 2 && u.any { it.isLetter() }) {
             sessionTranscript.add(TranscriptLine(isUser = true, text = u))
             spokenTurns++
             globalQuestionCount = storage.addQuestionCount(1)
-            userBuffer.clear()
         }
+        userBuffer.clear()
         val a = aiBuffer.toString().trim()
         if (a.isNotEmpty()) {
             sessionTranscript.add(TranscriptLine(isUser = false, text = a))
@@ -307,7 +311,6 @@ fun DeutschLiveVoiceScreen(
         val snapshotUnit = activePlan.unit
         val snapshotRecent = sessionTranscript.takeLast(4)
         val snapshotQCount = globalQuestionCount
-        // Use latest srsPhrases instead of stale start-of-call snapshot
         val livePhrases = srsPhrases
         val currentLearning = livePhrases.filter { it.isShortTermActive }.take(8)
         val currentThirdTests = livePhrases.filter { it.isReadyForThirdTest(snapshotQCount) }.take(5)
@@ -347,7 +350,6 @@ fun DeutschLiveVoiceScreen(
                             unitRuns = unitRuns,
                             allPhrases = updatedPhrases,
                             globalQuestionCount = globalQuestionCount,
-                            duolingoPosition = duolingoPosition,
                             checkpoint = updatedCp
                         )
                     }
@@ -365,7 +367,6 @@ fun DeutschLiveVoiceScreen(
             unitRuns = updatedRuns,
             allPhrases = srsPhrases,
             globalQuestionCount = globalQuestionCount,
-            duolingoPosition = duolingoPosition,
             checkpoint = null
         )
         activePlan = nextPlan
@@ -379,6 +380,7 @@ fun DeutschLiveVoiceScreen(
             liveCaption = ""
             liveUserCaption = ""
             lastUserActivityMs.set(0L)
+            lastRealMicSpeechMs.set(0L)
             aiRespondingFlag.set(true)
             nudgedThisTurn.set(true)
             if (isMuted) {
@@ -414,6 +416,7 @@ fun DeutschLiveVoiceScreen(
         aiRespondingFlag.set(false)
         nudgedThisTurn.set(false)
         lastUserActivityMs.set(0L)
+        lastRealMicSpeechMs.set(0L)
         orbState = VoiceOrbState.IDLE
         isMuted = false
         micLevel = 0f
@@ -463,6 +466,7 @@ fun DeutschLiveVoiceScreen(
         aiRespondingFlag.set(true)
         nudgedThisTurn.set(false)
         lastUserActivityMs.set(0L)
+        lastRealMicSpeechMs.set(0L)
         orbState = VoiceOrbState.CONNECTING
         statusText = if (activePlan.checkpoint != null) "Resuming lesson..." else "Connecting live voice..."
 
@@ -479,8 +483,11 @@ fun DeutschLiveVoiceScreen(
                                 onMicPcm16k = { pcm -> liveAgent.sendMicAudioChunk(pcm) },
                                 onMicLevel = { lvl ->
                                     micLevel = lvl
-                                    if (lvl > 0.14f && userBuffer.isNotEmpty()) {
-                                        lastUserActivityMs.set(System.currentTimeMillis())
+                                    if (lvl > 0.05f) {
+                                        lastRealMicSpeechMs.set(System.currentTimeMillis())
+                                        if (userBuffer.isNotEmpty()) {
+                                            lastUserActivityMs.set(System.currentTimeMillis())
+                                        }
                                     }
                                 },
                                 onAiLevel = { lvl -> aiLevel = lvl },
@@ -518,19 +525,22 @@ fun DeutschLiveVoiceScreen(
                 override fun onAiTranscriptDelta(text: String) {
                     aiRespondingFlag.set(true)
                     scope.launch {
-                        if (userBuffer.isNotEmpty()) {
-                            sessionTranscript.add(TranscriptLine(true, userBuffer.toString().trim()))
+                        val u = userBuffer.toString().trim()
+                        if (u.length >= 2 && u.any { it.isLetter() }) {
+                            sessionTranscript.add(TranscriptLine(true, u))
                             spokenTurns++
                             globalQuestionCount = storage.addQuestionCount(1)
-                            userBuffer.clear()
-                            lastUserActivityMs.set(0L)
                         }
+                        userBuffer.clear()
+                        lastUserActivityMs.set(0L)
                         aiBuffer.append(text)
                         liveCaption = aiBuffer.toString().trim()
                     }
                 }
 
                 override fun onUserTranscriptDelta(text: String) {
+                    // Ignore pure punctuation/noise fragments so ghost transcripts never build up
+                    if (text.none { it.isLetterOrDigit() }) return
                     lastUserActivityMs.set(System.currentTimeMillis())
                     nudgedThisTurn.set(false)
                     scope.launch {
@@ -567,21 +577,21 @@ fun DeutschLiveVoiceScreen(
 
                         val lower = finishedText.lowercase()
                         val looksLikeDeadEnd = finishedText.isNotEmpty() &&
-                            finishedText.length < 45 &&
+                            finishedText.length < 40 &&
                             !finishedText.contains("?") &&
                             !lower.contains("repeat") &&
                             !lower.contains("say") &&
                             !lower.contains("try") &&
-                            !lower.contains("translate") &&
                             !lower.contains("german") &&
-                            !lower.contains("sag")
+                            !lower.contains("catch") &&
+                            !lower.contains("ahead")
 
                         if (looksLikeDeadEnd && spokenTurns > 0 && nudgedThisTurn.compareAndSet(false, true)) {
-                            delay(900)
+                            delay(950)
                             if (orbState == VoiceOrbState.LISTENING && userBuffer.isEmpty() && !aiRespondingFlag.get()) {
                                 aiRespondingFlag.set(true)
                                 liveAgent.sendQuickNudge(
-                                    "Do not stop after short confirmation. Immediately give the next fresh prompt without translating your German."
+                                    "Do not stop after short confirmation. Immediately give the next named scenario in English."
                                 )
                             }
                         }
@@ -715,10 +725,7 @@ fun DeutschLiveVoiceScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     GlassPill(
                         label = "${activePlan.unit.stage.code} · ${activePlan.unit.number}/32",
-                        onClick = {
-                            duolingoDraft = duolingoPosition
-                            showProgressSheet = true
-                        }
+                        onClick = { showProgressSheet = true }
                     )
                     if (orbState == VoiceOrbState.IDLE) {
                         GlassPill(
@@ -771,6 +778,7 @@ fun DeutschLiveVoiceScreen(
 
                 Spacer(Modifier.height(6.dp))
 
+                val provenCount = srsPhrases.count { it.isMastered }
                 val subLabel = if (orbState == VoiceOrbState.IDLE) {
                     val resumeWord = activePlan.checkpoint?.activeWords?.firstOrNull()
                         ?: activePlan.learningWords.firstOrNull()?.let { "${it.german} (${it.independentUses}/2)" }
@@ -779,7 +787,7 @@ fun DeutschLiveVoiceScreen(
                     } else if (activePlan.checkpoint != null) {
                         "Resume: ${activePlan.unit.title}"
                     } else {
-                        "Synced: $duolingoPosition"
+                        "${activePlan.unit.title} · $provenCount known words"
                     }
                 } else {
                     val mins = sessionSeconds / 60
@@ -838,7 +846,7 @@ fun DeutschLiveVoiceScreen(
 
             if (orbState == VoiceOrbState.IDLE) {
                 Text(
-                    "2× shuffled drill · 3rd test after 15 questions",
+                    "Adapts to your proven vocabulary · Zero → B1",
                     color = Color(0x66D4D4DA),
                     fontSize = 11.sp,
                     modifier = Modifier.padding(bottom = 14.dp)
@@ -871,7 +879,7 @@ fun DeutschLiveVoiceScreen(
                             aiRespondingFlag.set(true)
                             nudgedThisTurn.set(true)
                             liveAgent.sendQuickNudge(
-                                "Explain the exact English meaning of that word/sentence briefly, then give me one quick try."
+                                "Explain the exact English meaning of that word briefly, then give me one quick try."
                             )
                         }
                     )
@@ -951,7 +959,7 @@ fun DeutschLiveVoiceScreen(
 
         if (showProgressSheet) {
             val masteredUnits = BackgroundCurriculum.units.count { (unitRuns[it.id] ?: 0) >= 3 }
-            val masteredWordCount = srsPhrases.count { it.isMastered }
+            val provenWordCount = srsPhrases.count { it.isMastered }
             val ready3rdCount = srsPhrases.count { it.isReadyForThirdTest(globalQuestionCount) }
             val learningWordCount = srsPhrases.count { it.isShortTermActive }
 
@@ -966,54 +974,10 @@ fun DeutschLiveVoiceScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Progress & Sync", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text("Vocabulary & Progress", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         GlassPill(label = "Close", onClick = { showProgressSheet = false })
                     }
                     Spacer(Modifier.height(10.dp))
-
-                    Text(
-                        "DUOLINGO POSITION (UPDATE ANYTIME)",
-                        color = TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = duolingoDraft,
-                            onValueChange = { duolingoDraft = it },
-                            placeholder = { Text("Section 1, Unit 7...", color = Color(0x73D4D4DA), fontSize = 12.sp) },
-                            singleLine = true,
-                            shape = CircleShape,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                focusedBorderColor = GlassBorderStrong,
-                                unfocusedBorderColor = GlassBorder,
-                                focusedContainerColor = Color(0x99121216),
-                                unfocusedContainerColor = Color(0x99121216),
-                                cursorColor = Color.White
-                            ),
-                            modifier = Modifier.weight(1f)
-                        )
-                        GlassPill(
-                            label = "Sync",
-                            active = true,
-                            onClick = {
-                                val clean = duolingoDraft.trim().ifBlank { AppStorage.DEFAULT_DUOLINGO_POSITION }
-                                duolingoPosition = clean
-                                duolingoDraft = clean
-                                storage.saveDuolingoPosition(clean)
-                            }
-                        )
-                    }
-
-                    Spacer(Modifier.height(12.dp))
                     Text(
                         "Stage: ${activePlan.unit.stage.code} · Unit ${activePlan.unit.number}/32 (${activePlan.unit.title})",
                         color = WarmAmber,
@@ -1037,7 +1001,7 @@ fun DeutschLiveVoiceScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "${totalSpeakingSec / 60} min · $learningWordCount active · $ready3rdCount ready 3rd test · $masteredWordCount mastered",
+                        "${totalSpeakingSec / 60} min · $learningWordCount active · $ready3rdCount 3rd test · $provenWordCount proven",
                         color = TextMuted,
                         fontSize = 12.sp
                     )
@@ -1050,7 +1014,7 @@ fun DeutschLiveVoiceScreen(
                     Spacer(Modifier.height(10.dp))
 
                     Text(
-                        "WORD POOL (TAP WORD TO MASTER · × TO REMOVE)",
+                        "WORD BANK (TAP WORD TO MARK KNOWN · × TO REMOVE)",
                         color = TextMuted,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -1060,20 +1024,20 @@ fun DeutschLiveVoiceScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(155.dp)
+                            .height(185.dp)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         if (srsPhrases.isEmpty()) {
                             Text(
-                                "Difficult/new words track here: 0/2 → 2/2 → wait 15 questions → 3/3 mastered.",
+                                "Your German vocabulary builds automatically here as you speak.",
                                 color = TextMuted,
                                 fontSize = 12.sp
                             )
                         } else {
-                            srsPhrases.take(40).forEach { p ->
+                            srsPhrases.take(45).forEach { p ->
                                 val (badgeText, badgeColor) = when {
-                                    p.isMastered -> "✓ 3/3" to Color(0xFF86EFAC)
+                                    p.isMastered -> "✓ Known" to Color(0xFF86EFAC)
                                     p.isReadyForThirdTest(globalQuestionCount) -> "TEST 3/3" to AccentGreen
                                     p.isWaitingForThirdTest(globalQuestionCount) ->
                                         "2/3 · ${p.questionsLeftUntilThirdTest(globalQuestionCount)}q" to CoolCyan
