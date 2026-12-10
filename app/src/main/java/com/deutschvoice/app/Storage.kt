@@ -126,13 +126,27 @@ class AppStorage(context: Context) {
         prefs.edit().putString("srs_phrases", arr.toString()).apply()
     }
 
-    /**
-     * Rule:
-     * - Initial shuffled practice caps at 2 independent uses max (0 -> 1 -> 2).
-     * - When a word hits 2, stamp `secondUseAtQuestion = currentQuestionCount` and pause it.
-     * - After 15 spoken questions (`currentQuestionCount - secondUseAtQuestion >= 15`),
-     *   passing the 3rd delayed test promotes it to 3 (Confirmed Mastered).
-     */
+    fun markPhraseMastered(german: String): List<SrsPhrase> {
+        val now = System.currentTimeMillis()
+        val qCount = getGlobalQuestionCount()
+        val updated = loadSrsPhrases().map { p ->
+            if (p.german.equals(german, ignoreCase = true)) {
+                p.copy(independentUses = 3, box = maxOf(p.box, 3), nextDueMs = now + 7L * dayMs)
+            } else {
+                p
+            }
+        }
+        val sorted = sortPhrases(updated, qCount)
+        saveSrsPhrases(sorted)
+        return sorted
+    }
+
+    fun removePhrase(german: String): List<SrsPhrase> {
+        val updated = loadSrsPhrases().filterNot { it.german.equals(german, ignoreCase = true) }
+        saveSrsPhrases(updated)
+        return updated
+    }
+
     fun applyWordMasteryUpdate(
         wordUpdates: List<WordMasteryUpdate>,
         passedDue: List<String>,
@@ -142,7 +156,7 @@ class AppStorage(context: Context) {
         val now = System.currentTimeMillis()
         val list = loadSrsPhrases().toMutableList()
 
-        // 1. Update spaced-repetition intervals for already-mastered words
+        // 1. Update 24h / SRS spaced-repetition intervals for mastered words
         for (i in list.indices) {
             val p = list[i]
             val wasMissed = missedDue.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
@@ -174,11 +188,7 @@ class AppStorage(context: Context) {
                 val existing = list[idx]
                 when {
                     existing.isShortTermActive -> {
-                        val nextUses = if (u.neededHelp && added == 0) {
-                            existing.independentUses
-                        } else {
-                            (existing.independentUses + added).coerceAtMost(2)
-                        }
+                        val nextUses = (existing.independentUses + added).coerceAtMost(2)
                         val stamp = if (nextUses == 2) currentQuestionCount else existing.secondUseAtQuestion
                         list[idx] = existing.copy(
                             english = u.english.ifBlank { existing.english },
@@ -188,15 +198,13 @@ class AppStorage(context: Context) {
                     }
                     existing.isReadyForThirdTest(currentQuestionCount) -> {
                         if (added > 0 && !u.neededHelp) {
-                            // Passed delayed 3rd recall after 15+ questions -> Confirmed Mastered
                             list[idx] = existing.copy(
                                 english = u.english.ifBlank { existing.english },
                                 independentUses = 3,
                                 box = 2,
                                 nextDueMs = now + dayMs
                             )
-                        } else if (u.neededHelp) {
-                            // Forgot on 3rd test -> back to 1/2 for 1 clean reinforcement
+                        } else if (u.neededHelp && added == 0) {
                             list[idx] = existing.copy(
                                 english = u.english.ifBlank { existing.english },
                                 independentUses = 1,
@@ -204,26 +212,11 @@ class AppStorage(context: Context) {
                             )
                         }
                     }
-                    existing.isWaitingForThirdTest(currentQuestionCount) -> {
-                        if (u.neededHelp) {
-                            list[idx] = existing.copy(
-                                independentUses = 1,
-                                secondUseAtQuestion = 0
-                            )
-                        }
-                    }
-                    else -> {
-                        if (u.neededHelp) {
-                            list[idx] = existing.copy(
-                                independentUses = 1,
-                                secondUseAtQuestion = 0,
-                                box = 1
-                            )
-                        }
-                    }
+                    // Keep waiting (2/3) and mastered (3/3) words stable unless explicitly missed on a due test
+                    else -> Unit
                 }
             } else {
-                val initialUses = if (u.neededHelp && added == 0) 0 else added.coerceAtMost(2)
+                val initialUses = added.coerceAtMost(2)
                 list.add(
                     0,
                     SrsPhrase(
@@ -238,8 +231,13 @@ class AppStorage(context: Context) {
             }
         }
 
-        // Order: Ready for 3rd test -> Actively learning (0-1/2) -> Waiting for 15 questions -> Mastered (3/3)
-        val sorted = list.sortedWith(
+        val sorted = sortPhrases(list, currentQuestionCount)
+        saveSrsPhrases(sorted)
+        return sorted
+    }
+
+    private fun sortPhrases(list: List<SrsPhrase>, currentQuestionCount: Int): List<SrsPhrase> =
+        list.sortedWith(
             compareBy<SrsPhrase> {
                 when {
                     it.isReadyForThirdTest(currentQuestionCount) -> 0
@@ -249,10 +247,6 @@ class AppStorage(context: Context) {
                 }
             }.thenBy { it.independentUses }
         )
-
-        saveSrsPhrases(sorted)
-        return sorted
-    }
 
     fun loadCheckpoint(): SessionCheckpoint? {
         val raw = prefs.getString("session_checkpoint", null) ?: return null
@@ -292,7 +286,7 @@ class AppStorage(context: Context) {
 
     fun saveCheckpoint(checkpoint: SessionCheckpoint) {
         val exArr = JSONArray()
-        checkpoint.recentExchanges.takeLast(8).forEach { line ->
+        checkpoint.recentExchanges.takeLast(4).forEach { line ->
             exArr.put(
                 JSONObject().apply {
                     put("isUser", line.isUser)
@@ -303,7 +297,7 @@ class AppStorage(context: Context) {
         val obj = JSONObject().apply {
             put("unitId", checkpoint.unitId)
             put("lastSummary", checkpoint.lastSummary)
-            put("activeWords", JSONArray(checkpoint.activeWords.take(6)))
+            put("activeWords", JSONArray(checkpoint.activeWords.take(4)))
             put("recentExchanges", exArr)
             put("updatedAtMs", checkpoint.updatedAtMs)
         }
