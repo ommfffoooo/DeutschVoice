@@ -5,24 +5,24 @@ enum class CefrStage(
     val title: String,
     val balanceNote: String
 ) {
-    A0("A0", "Absolute Zero", "85% clear B1 English · 15% slow German"),
-    A1("A1", "Survival Basics", "60% B1 English · 40% German"),
-    A2("A2", "Everyday Calls", "25% English · 75% German"),
-    B1("B1", "B1 Fluency", "5% English · 95% natural German")
+    A0("A0", "Foundation", "Clear English coaching · controlled beginner German"),
+    A1("A1", "Survival Basics", "English facilitation · practical short German"),
+    A2("A2", "Everyday Calls", "Concise English fixes · growing German dialogue"),
+    B1("B1", "B1 Fluency", "Direct natural German · English only on request")
 }
 
 enum class TrainingMethod(val label: String, val coachStyle: String) {
     BUILDING_BLOCKS(
         "Building Blocks",
-        "Introduce 1 new/tricky word or verb pattern with its exact English meaning (1st time only), test it in a named scenario, then shuffle it back up to 2 times max."
+        "Introduce 1 new/tricky word or verb pattern with its English meaning (1st time only), test it in a named scenario, then shuffle it back up to 2 times max."
     ),
     SHADOWING(
         "Shadowing & Accent",
-        "Model natural German sounds (ch, sch, r, ä/ö/ü, ß) inside realistic short sentences, correct sound errors directly, and shuffle tricky words back."
+        "Model natural German sounds (ch, sch, r, ä/ö/ü, ß) inside short sentences built from known words, correct pronunciation directly, and shuffle tricky words back."
     ),
     MINI_STORY(
         "Mini-Story",
-        "Tell a grounded 2-sentence story using named characters and target words (explaining brand-new words on 1st appearance only), then ask short scenario questions."
+        "Tell a grounded 2-sentence story using named characters and known words (explaining at most 1 new word on 1st appearance), then ask short scenario questions."
     ),
     PATTERN_DRILL(
         "Pattern Reflex",
@@ -30,11 +30,11 @@ enum class TrainingMethod(val label: String, val coachStyle: String) {
     ),
     REAL_ROLEPLAY(
         "Real Roleplay",
-        "Run a realistic phone conversation in character. Correct mistakes directly, have the learner fix them cleanly, and weave tricky words back later."
+        "Run a realistic short call in character using the learner's known vocabulary. Correct mistakes directly and weave tricky words back later."
     ),
     SRS_RECALL(
         "SRS Recall",
-        "Test due mastered German words inside fresh named scenarios without giving the German or English meaning away."
+        "Test due mastered German words inside fresh named scenarios without revealing their English meaning."
     )
 }
 
@@ -78,7 +78,8 @@ data class WordMasteryUpdate(
     val german: String,
     val english: String,
     val independentUsesAdded: Int,
-    val neededHelp: Boolean
+    val neededHelp: Boolean,
+    val alreadyKnown: Boolean = false
 )
 
 data class TranscriptLine(
@@ -103,17 +104,16 @@ data class BackgroundPlan(
     val masteredWords: List<SrsPhrase>,
     val duePhrases: List<SrsPhrase>,
     val globalQuestionCount: Int,
-    val duolingoPosition: String,
     val checkpoint: SessionCheckpoint?,
     val isSrsSession: Boolean
 )
 
 object BackgroundCurriculum {
     val units = listOf(
-        // A0: Absolute Zero (6 Units)
-        CurriculumUnit("a0_1", 1, CefrStage.A0, "German Sounds & First Hello", "Pronouncing ch, sch, ei/ie, ä/ö/ü + Hallo, ich bin", TrainingMethod.SHADOWING),
+        // A0: Foundation (6 Units)
+        CurriculumUnit("a0_1", 1, CefrStage.A0, "German Sounds & First Hello", "Pronouncing ch, sch, ei/ie, ä/ö/ü + Hallo, ich bin, gut, müde", TrainingMethod.SHADOWING),
         CurriculumUnit("a0_2", 2, CefrStage.A0, "Name, Origin & Living", "ich heiße, ich komme aus, ich wohne in, Und du?", TrainingMethod.BUILDING_BLOCKS),
-        CurriculumUnit("a0_3", 3, CefrStage.A0, "'I Would Like' & 'I Have'", "ich möchte, ich habe, bitte, danke, Kaffee, Wasser", TrainingMethod.BUILDING_BLOCKS),
+        CurriculumUnit("a0_3", 3, CefrStage.A0, "'I Would Like' & 'I Have'", "ich möchte, ich habe, bitte, danke, der Kaffee, das Wasser", TrainingMethod.BUILDING_BLOCKS),
         CurriculumUnit("a0_4", 4, CefrStage.A0, "Survival Help & Negation", "Ich verstehe nicht, langsam bitte, nicht vs kein", TrainingMethod.BUILDING_BLOCKS),
         CurriculumUnit("a0_5", 5, CefrStage.A0, "W-Questions & Present Tense", "wer, was, wo, wie, warum + present tense (-e, -st, -t, -en)", TrainingMethod.PATTERN_DRILL),
         CurriculumUnit("a0_6", 6, CefrStage.A0, "Numbers, Time & Days", "1-100, um 8 Uhr, am Montag, Wie viel?", TrainingMethod.PATTERN_DRILL),
@@ -126,7 +126,7 @@ object BackgroundCurriculum {
         CurriculumUnit("a1_11", 11, CefrStage.A1, "Separable Verbs", "aufstehen, einkaufen, anrufen, anfangen", TrainingMethod.PATTERN_DRILL),
         CurriculumUnit("a1_12", 12, CefrStage.A1, "Directions & Transport", "Wo ist..., links/rechts/geradeaus, mit dem Zug", TrainingMethod.REAL_ROLEPLAY),
         CurriculumUnit("a1_13", 13, CefrStage.A1, "Doctor & Health", "Mir tut ... weh, ich habe Fieber/Kopfschmerzen", TrainingMethod.REAL_ROLEPLAY),
-        CurriculumUnit("a1_14", 14, CefrStage.A1, "Family, Home & Weather", "mein/dein, Wohnung, es regnet / es ist warm", TrainingMethod.MINI_STORY),
+        CurriculumUnit("a1_14", 14, CefrStage.A1, "Family, Home & Weather", "mein/dein, die Wohnung, es regnet / es ist warm", TrainingMethod.MINI_STORY),
 
         // A2: Everyday Life (9 Units)
         CurriculumUnit("a2_15", 15, CefrStage.A2, "Yesterday (Perfekt haben)", "habe gearbeitet/gemacht/gegessen/gelernt", TrainingMethod.PATTERN_DRILL),
@@ -135,8 +135,8 @@ object BackgroundCurriculum {
         CurriculumUnit("a2_18", 18, CefrStage.A2, "Reasons with 'weil' & 'aber'", "Subordinate word order with weil vs aber", TrainingMethod.PATTERN_DRILL),
         CurriculumUnit("a2_19", 19, CefrStage.A2, "Comparisons & Preferences", "besser als, genauso wie, lieber, am liebsten", TrainingMethod.MINI_STORY),
         CurriculumUnit("a2_20", 20, CefrStage.A2, "Appointments & Plans", "Hätten Sie Zeit?, am Samstag klappt es nicht", TrainingMethod.REAL_ROLEPLAY),
-        CurriculumUnit("a2_21", 21, CefrStage.A2, "Apartment & Landlord", "Die Heizung geht nicht, Miete, Kaution", TrainingMethod.REAL_ROLEPLAY),
-        CurriculumUnit("a2_22", 22, CefrStage.A2, "Travel Delays & Complaints", "Verspätung, umbuchen, sich beschweren", TrainingMethod.REAL_ROLEPLAY),
+        CurriculumUnit("a2_21", 21, CefrStage.A2, "Apartment & Landlord", "Die Heizung geht nicht, die Miete, die Kaution", TrainingMethod.REAL_ROLEPLAY),
+        CurriculumUnit("a2_22", 22, CefrStage.A2, "Travel Delays & Complaints", "die Verspätung, umbuchen, sich beschweren", TrainingMethod.REAL_ROLEPLAY),
         CurriculumUnit("a2_23", 23, CefrStage.A2, "Work & Reflexive Verbs", "sich freuen, sich ärgern, sich treffen, Deadlines", TrainingMethod.MINI_STORY),
 
         // B1: Fluency (9 Units)
@@ -155,7 +155,6 @@ object BackgroundCurriculum {
         unitRuns: Map<String, Int>,
         allPhrases: List<SrsPhrase>,
         globalQuestionCount: Int,
-        duolingoPosition: String,
         checkpoint: SessionCheckpoint?,
         nowMs: Long = System.currentTimeMillis()
     ): BackgroundPlan {
@@ -179,10 +178,9 @@ object BackgroundCurriculum {
                 masteryStep = runs,
                 learningWords = learningWords.take(8),
                 delayedThirdTestWords = delayedThirdTests.take(5),
-                masteredWords = masteredWords.take(25),
+                masteredWords = masteredWords.take(45),
                 duePhrases = due.take(8),
                 globalQuestionCount = globalQuestionCount,
-                duolingoPosition = duolingoPosition,
                 checkpoint = null,
                 isSrsSession = true
             )
@@ -204,10 +202,9 @@ object BackgroundCurriculum {
             masteryStep = runs,
             learningWords = learningWords.take(10),
             delayedThirdTestWords = delayedThirdTests.take(5),
-            masteredWords = masteredWords.take(25),
+            masteredWords = masteredWords.take(45),
             duePhrases = due.take(5),
             globalQuestionCount = globalQuestionCount,
-            duolingoPosition = duolingoPosition,
             checkpoint = activeCheckpoint,
             isSrsSession = false
         )
