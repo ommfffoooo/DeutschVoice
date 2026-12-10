@@ -259,7 +259,7 @@ fun DeutschLiveVoiceScreen(
                 ) {
                     aiRespondingFlag.set(true)
                     liveAgent.sendQuickNudge(
-                        "The learner just replied: \"$heardSoFar\". Give crisp facilitator feedback and immediately continue with the next named scenario."
+                        "The learner just replied: \"$heardSoFar\". Give crisp facilitator feedback and immediately move to the next fresh prompt without translating your German sentence."
                     )
                 }
             }
@@ -288,7 +288,7 @@ fun DeutschLiveVoiceScreen(
             unitId = activePlan.unit.id,
             lastSummary = existing?.lastSummary.orEmpty(),
             activeWords = existing?.activeWords.orEmpty(),
-            recentExchanges = sessionTranscript.takeLast(8),
+            recentExchanges = sessionTranscript.takeLast(4),
             updatedAtMs = System.currentTimeMillis()
         )
         storage.saveCheckpoint(cp)
@@ -304,20 +304,25 @@ fun DeutschLiveVoiceScreen(
         if (apiKey.isBlank() || newSlice.size < 2) return
         lastAnalyzedIndex = sessionTranscript.size
 
-        val snapshotPlan = activePlan
-        val snapshotRecent = sessionTranscript.takeLast(8)
+        val snapshotUnit = activePlan.unit
+        val snapshotRecent = sessionTranscript.takeLast(4)
         val snapshotQCount = globalQuestionCount
-        val prevSummary = checkpoint?.takeIf { it.unitId == snapshotPlan.unit.id }?.lastSummary.orEmpty()
+        // Use latest srsPhrases instead of stale start-of-call snapshot
+        val livePhrases = srsPhrases
+        val currentLearning = livePhrases.filter { it.isShortTermActive }.take(8)
+        val currentThirdTests = livePhrases.filter { it.isReadyForThirdTest(snapshotQCount) }.take(5)
+        val currentDue = livePhrases.filter { it.isDue() }.take(5)
+        val prevSummary = checkpoint?.takeIf { it.unitId == snapshotUnit.id }?.lastSummary.orEmpty()
 
         persistScope.launch {
             try {
                 val analysis = analyzer.analyzeSession(
                     apiKey = apiKey,
-                    unit = snapshotPlan.unit,
+                    unit = snapshotUnit,
                     transcript = newSlice,
-                    learningWords = snapshotPlan.learningWords,
-                    delayedThirdTestWords = snapshotPlan.delayedThirdTestWords,
-                    duePhrases = snapshotPlan.duePhrases,
+                    learningWords = currentLearning,
+                    delayedThirdTestWords = currentThirdTests,
+                    duePhrases = currentDue,
                     previousSummary = prevSummary
                 )
                 val updatedPhrases = storage.applyWordMasteryUpdate(
@@ -327,7 +332,7 @@ fun DeutschLiveVoiceScreen(
                     currentQuestionCount = snapshotQCount
                 )
                 val updatedCp = SessionCheckpoint(
-                    unitId = snapshotPlan.unit.id,
+                    unitId = snapshotUnit.id,
                     lastSummary = analysis.resumeSummary.ifBlank { prevSummary },
                     activeWords = analysis.activeWords,
                     recentExchanges = snapshotRecent,
@@ -397,7 +402,7 @@ fun DeutschLiveVoiceScreen(
             if (elapsed >= 8) {
                 totalSpeakingSec = storage.addSpeakingSeconds(elapsed)
             }
-            if (snapshotTurns >= 6 && !snapshotPlan.isSrsSession) {
+            if (snapshotTurns >= 4 && !snapshotPlan.isSrsSession) {
                 unitRuns = storage.incrementUnitRun(snapshotPlan.unit.id)
             }
             runBackgroundAnalysis(isFinal = true)
@@ -469,30 +474,32 @@ fun DeutschLiveVoiceScreen(
                 override fun onConnected(modelName: String) {
                     scope.launch {
                         activeModelLabel = modelName
-                        val audioOk = audioEngine.start(
-                            onMicPcm16k = { pcm -> liveAgent.sendMicAudioChunk(pcm) },
-                            onMicLevel = { lvl ->
-                                micLevel = lvl
-                                if (lvl > 0.14f && userBuffer.isNotEmpty()) {
-                                    lastUserActivityMs.set(System.currentTimeMillis())
-                                }
-                            },
-                            onAiLevel = { lvl -> aiLevel = lvl },
-                            onAiSpeaking = { speaking ->
-                                if (orbState != VoiceOrbState.IDLE) {
-                                    orbState = when {
-                                        speaking -> VoiceOrbState.SPEAKING
-                                        isMuted -> VoiceOrbState.MUTED
-                                        else -> VoiceOrbState.LISTENING
+                        val audioOk = withContext(Dispatchers.IO) {
+                            audioEngine.start(
+                                onMicPcm16k = { pcm -> liveAgent.sendMicAudioChunk(pcm) },
+                                onMicLevel = { lvl ->
+                                    micLevel = lvl
+                                    if (lvl > 0.14f && userBuffer.isNotEmpty()) {
+                                        lastUserActivityMs.set(System.currentTimeMillis())
                                     }
-                                    statusText = when (orbState) {
-                                        VoiceOrbState.SPEAKING -> "Speaking · interrupt anytime"
-                                        VoiceOrbState.MUTED -> "Muted"
-                                        else -> "Listening..."
+                                },
+                                onAiLevel = { lvl -> aiLevel = lvl },
+                                onAiSpeaking = { speaking ->
+                                    if (orbState != VoiceOrbState.IDLE) {
+                                        orbState = when {
+                                            speaking -> VoiceOrbState.SPEAKING
+                                            isMuted -> VoiceOrbState.MUTED
+                                            else -> VoiceOrbState.LISTENING
+                                        }
+                                        statusText = when (orbState) {
+                                            VoiceOrbState.SPEAKING -> "Speaking · interrupt anytime"
+                                            VoiceOrbState.MUTED -> "Muted"
+                                            else -> "Listening..."
+                                        }
                                     }
                                 }
-                            }
-                        )
+                            )
+                        }
                         if (audioOk) {
                             orbState = VoiceOrbState.LISTENING
                             statusText = "Listening..."
@@ -574,7 +581,7 @@ fun DeutschLiveVoiceScreen(
                             if (orbState == VoiceOrbState.LISTENING && userBuffer.isEmpty() && !aiRespondingFlag.get()) {
                                 aiRespondingFlag.set(true)
                                 liveAgent.sendQuickNudge(
-                                    "Do not stop after short confirmation. Immediately give the next named scenario now."
+                                    "Do not stop after short confirmation. Immediately give the next fresh prompt without translating your German."
                                 )
                             }
                         }
@@ -864,7 +871,7 @@ fun DeutschLiveVoiceScreen(
                             aiRespondingFlag.set(true)
                             nudgedThisTurn.set(true)
                             liveAgent.sendQuickNudge(
-                                "I don't know that word yet. Explain its exact English meaning directly and give me a named scenario to practice it."
+                                "Explain the exact English meaning of that word/sentence briefly, then give me one quick try."
                             )
                         }
                     )
@@ -1043,7 +1050,7 @@ fun DeutschLiveVoiceScreen(
                     Spacer(Modifier.height(10.dp))
 
                     Text(
-                        "WORD POOL (2× MAX NOW · 3RD TEST AFTER 15 QUESTIONS)",
+                        "WORD POOL (TAP WORD TO MASTER · × TO REMOVE)",
                         color = TextMuted,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -1053,9 +1060,9 @@ fun DeutschLiveVoiceScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(150.dp)
+                            .height(155.dp)
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         if (srsPhrases.isEmpty()) {
                             Text(
@@ -1064,7 +1071,7 @@ fun DeutschLiveVoiceScreen(
                                 fontSize = 12.sp
                             )
                         } else {
-                            srsPhrases.take(35).forEach { p ->
+                            srsPhrases.take(40).forEach { p ->
                                 val (badgeText, badgeColor) = when {
                                     p.isMastered -> "✓ 3/3" to Color(0xFF86EFAC)
                                     p.isReadyForThirdTest(globalQuestionCount) -> "TEST 3/3" to AccentGreen
@@ -1081,20 +1088,42 @@ fun DeutschLiveVoiceScreen(
                                         "${p.german} — ${p.english}",
                                         color = TextMain,
                                         fontSize = 13.sp,
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable {
+                                                if (!p.isMastered) {
+                                                    srsPhrases = storage.markPhraseMastered(p.german)
+                                                }
+                                            }
+                                            .padding(vertical = 2.dp)
                                     )
-                                    Text(
-                                        badgeText,
-                                        color = badgeColor,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            badgeText,
+                                            color = badgeColor,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            "×",
+                                            color = TextMuted,
+                                            fontSize = 16.sp,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    srsPhrases = storage.removePhrase(p.german)
+                                                }
+                                                .padding(horizontal = 4.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                     Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         GlassPill(
                             label = "Next Unit ⏭",
                             active = true,
@@ -1104,7 +1133,14 @@ fun DeutschLiveVoiceScreen(
                             }
                         )
                         GlassPill(
-                            label = "Reset Progress",
+                            label = "Clear Resume",
+                            onClick = {
+                                storage.clearCheckpoint()
+                                checkpoint = null
+                            }
+                        )
+                        GlassPill(
+                            label = "Reset",
                             onClick = {
                                 storage.resetProgress()
                                 unitRuns = emptyMap()
