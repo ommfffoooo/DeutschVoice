@@ -8,24 +8,10 @@ class AppStorage(context: Context) {
     private val prefs = context.getSharedPreferences("deutsch_live_b1_prefs", Context.MODE_PRIVATE)
     private val dayMs = 24L * 60L * 60L * 1000L
 
-    companion object {
-        const val DEFAULT_DUOLINGO_POSITION = "Section 1, Unit 7 — Use the present tense"
-    }
-
     fun getApiKey(): String = prefs.getString("api_key", "") ?: ""
 
     fun saveApiKey(key: String) {
         prefs.edit().putString("api_key", key.trim()).apply()
-    }
-
-    fun getDuolingoPosition(): String =
-        prefs.getString("duolingo_position", DEFAULT_DUOLINGO_POSITION)
-            ?.ifBlank { DEFAULT_DUOLINGO_POSITION }
-            ?: DEFAULT_DUOLINGO_POSITION
-
-    fun saveDuolingoPosition(position: String) {
-        val clean = position.trim().ifBlank { DEFAULT_DUOLINGO_POSITION }
-        prefs.edit().putString("duolingo_position", clean).apply()
     }
 
     fun getGlobalQuestionCount(): Int = prefs.getInt("global_question_count", 0)
@@ -111,7 +97,7 @@ class AppStorage(context: Context) {
 
     private fun saveSrsPhrases(list: List<SrsPhrase>) {
         val arr = JSONArray()
-        list.take(400).forEach { p ->
+        list.take(500).forEach { p ->
             arr.put(
                 JSONObject().apply {
                     put("german", p.german)
@@ -156,7 +142,7 @@ class AppStorage(context: Context) {
         val now = System.currentTimeMillis()
         val list = loadSrsPhrases().toMutableList()
 
-        // 1. Update 24h / SRS spaced-repetition intervals for mastered words
+        // 1. Update 24h / SRS intervals for due mastered words
         for (i in list.indices) {
             val p = list[i]
             val wasMissed = missedDue.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
@@ -177,7 +163,7 @@ class AppStorage(context: Context) {
             }
         }
 
-        // 2. Apply 2-max short-term + 15-question delayed 3rd-test progression
+        // 2. Apply dynamic vocabulary tracking (fast-track proven known + 2-max & 15q 3rd test)
         for (u in wordUpdates) {
             val cleanDe = u.german.trim()
             if (cleanDe.isEmpty()) continue
@@ -187,6 +173,14 @@ class AppStorage(context: Context) {
             if (idx >= 0) {
                 val existing = list[idx]
                 when {
+                    u.alreadyKnown && !u.neededHelp -> {
+                        list[idx] = existing.copy(
+                            english = u.english.ifBlank { existing.english },
+                            independentUses = maxOf(existing.independentUses, 3),
+                            box = maxOf(existing.box, 2),
+                            nextDueMs = maxOf(existing.nextDueMs, now + 7L * dayMs)
+                        )
+                    }
                     existing.isShortTermActive -> {
                         val nextUses = (existing.independentUses + added).coerceAtMost(2)
                         val stamp = if (nextUses == 2) currentQuestionCount else existing.secondUseAtQuestion
@@ -212,22 +206,35 @@ class AppStorage(context: Context) {
                             )
                         }
                     }
-                    // Keep waiting (2/3) and mastered (3/3) words stable unless explicitly missed on a due test
                     else -> Unit
                 }
             } else {
-                val initialUses = added.coerceAtMost(2)
-                list.add(
-                    0,
-                    SrsPhrase(
-                        german = cleanDe,
-                        english = u.english.trim(),
-                        independentUses = initialUses,
-                        secondUseAtQuestion = if (initialUses == 2) currentQuestionCount else 0,
-                        box = 1,
-                        nextDueMs = now
+                if (u.alreadyKnown && !u.neededHelp) {
+                    // Learner already knows this word cleanly -> add directly to Proven Known
+                    list.add(
+                        SrsPhrase(
+                            german = cleanDe,
+                            english = u.english.trim(),
+                            independentUses = 3,
+                            secondUseAtQuestion = currentQuestionCount,
+                            box = 2,
+                            nextDueMs = now + 7L * dayMs
+                        )
                     )
-                )
+                } else {
+                    val initialUses = added.coerceAtMost(2)
+                    list.add(
+                        0,
+                        SrsPhrase(
+                            german = cleanDe,
+                            english = u.english.trim(),
+                            independentUses = initialUses,
+                            secondUseAtQuestion = if (initialUses == 2) currentQuestionCount else 0,
+                            box = 1,
+                            nextDueMs = now
+                        )
+                    )
+                }
             }
         }
 
@@ -315,6 +322,7 @@ class AppStorage(context: Context) {
             .remove("global_question_count")
             .remove("total_speaking_sec")
             .remove("session_checkpoint")
+            .remove("duolingo_position")
             .apply()
     }
 }
