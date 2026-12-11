@@ -151,7 +151,7 @@ class AppStorage(context: Context) {
         val now = System.currentTimeMillis()
         val list = loadSrsPhrases().toMutableList()
 
-        // 1. Update 24h / SRS intervals for due mastered words
+        // 1. Update standard SRS intervals for due mastered words
         for (i in list.indices) {
             val p = list[i]
             val wasMissed = missedDue.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
@@ -161,10 +161,11 @@ class AppStorage(context: Context) {
                 wasPassed -> {
                     val nextBox = (p.box + 1).coerceAtMost(5)
                     val days = when (nextBox) {
-                        1, 2 -> 1L
-                        3 -> 3L
-                        4 -> 7L
-                        else -> 21L
+                        1 -> 1L
+                        2 -> 3L
+                        3 -> 7L
+                        4 -> 14L
+                        else -> 30L
                     }
                     p.copy(independentUses = maxOf(p.independentUses, 3), box = nextBox, nextDueMs = now + days * dayMs)
                 }
@@ -205,7 +206,7 @@ class AppStorage(context: Context) {
                                 english = u.english.ifBlank { existing.english },
                                 independentUses = 3,
                                 box = 2,
-                                nextDueMs = now + dayMs
+                                nextDueMs = now + 7L * dayMs
                             )
                         } else if (u.neededHelp && added == 0) {
                             list[idx] = existing.copy(
