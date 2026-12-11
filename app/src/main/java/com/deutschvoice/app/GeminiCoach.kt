@@ -37,7 +37,6 @@ class GeminiLiveAgent {
     private var currentSystemPrompt = ""
     private var currentMicMode = MicMode.TAP_TO_TALK
     private var currentIsResume = false
-    private var currentHasWarmup = false
     private var callbacks: Callbacks? = null
 
     interface Callbacks {
@@ -57,7 +56,6 @@ class GeminiLiveAgent {
         currentMicMode = micMode
         currentIsResume = plan.checkpoint != null &&
             (plan.checkpoint.lastSummary.isNotBlank() || plan.checkpoint.recentExchanges.isNotEmpty())
-        currentHasWarmup = plan.duePhrases.isNotEmpty()
         currentSystemPrompt = buildBackgroundTutorPrompt(plan)
         callbacks = listener
         modelIndex = 0
@@ -161,13 +159,10 @@ class GeminiLiveAgent {
             if (root.has("setupComplete")) {
                 if (setupDone.compareAndSet(false, true)) {
                     callbacks?.onConnected(model.removePrefix("models/"))
-                    val kickoff = when {
-                        currentHasWarmup ->
-                            "Start the 60-second 24-hour warm-up in English. Give ONE short named scenario testing the first warm-up word cold (no hint, no German translation)."
-                        currentIsResume ->
-                            "Resume right from the checkpoint in clear English—do not repeat old scenarios. Give ONE fresh named scenario using known words or introduce 1 new word."
-                        else ->
-                            "Start in clear English—no hype or intro. Teach ONE useful German word (with der/die/das if noun) + its English meaning once, then give one short named English scenario to say in German."
+                    val kickoff = if (currentIsResume) {
+                        "Resume right from the checkpoint in clear English without repeating old scenarios. Give ONE fresh named scenario now without revealing the meaning of words already introduced."
+                    } else {
+                        "Start in clear English—no hype or long intro. Introduce ONE useful German word with its English meaning once, then immediately give one short named scenario to say in German."
                     }
                     sendClientText(kickoff)
                 }
@@ -258,7 +253,7 @@ class GeminiLiveAgent {
             "SWITCH LESSON NOW.",
             "Drop the previous topic completely—no recap.",
             "New Unit ${u.number}/32: ${u.title} (${u.stage.code}), Focus: ${u.grammarFocus}.",
-            "Speak in clear English, teach ONE new word (with der/die/das if noun) + its English meaning once, then give one short named scenario."
+            "Speak in clear English, teach ONE new German word with its English meaning once, then give one short named scenario."
         ).joinToString(" ")
         sendClientText(cmd)
     }
@@ -292,26 +287,26 @@ class GeminiLiveAgent {
 
     private fun buildBackgroundTutorPrompt(plan: BackgroundPlan): String {
         val unit = plan.unit
-        val warmupLine = if (plan.duePhrases.isNotEmpty()) {
-            "24H WARM-UP (test 1× each cold at start, max 3 words): ${plan.duePhrases.take(3).joinToString(", ") { it.german }}"
+        val srsLine = if (plan.isSrsSession && plan.duePhrases.isNotEmpty()) {
+            "DUE SRS WORDS (test in named scenarios without revealing meaning): ${plan.duePhrases.take(6).joinToString(", ") { it.german }}"
         } else ""
 
         val learningLine = if (plan.learningWords.isNotEmpty()) {
-            "ACTIVE POOL (under 2/2 — shuffle max 1-2× this call, then introduce NEW words): " +
+            "ACTIVE SHUFFLE POOL (max 2 independent uses — shuffle max 1-2× this call, then introduce NEW words): " +
                 plan.learningWords.take(4).joinToString(", ") { "${it.german} [${it.independentUses}/2]" }
         } else {
-            "ACTIVE POOL: Empty — introduce fresh words from this unit one at a time."
+            "ACTIVE SHUFFLE POOL: Empty — introduce fresh words from this unit one at a time."
         }
 
         val thirdTestLine = if (plan.delayedThirdTestWords.isNotEmpty()) {
-            "DELAYED 3RD TEST (15+ questions passed — slip 1× cold with zero hints): " +
+            "DELAYED 3RD TEST (15+ questions passed — slip 1× into a named scenario without revealing meaning): " +
                 plan.delayedThirdTestWords.take(3).joinToString(", ") { it.german }
         } else ""
 
         val knownLine = if (plan.masteredWords.isNotEmpty()) {
-            "PROVEN KNOWN VOCABULARY (learner actually knows these): ${plan.masteredWords.joinToString(", ") { it.german }}"
+            "PROVEN KNOWN VOCABULARY (learner already knows these): ${plan.masteredWords.joinToString(", ") { it.german }}"
         } else {
-            "PROVEN KNOWN VOCABULARY: Empty — assume the learner is starting fresh; if they know a word cleanly right away, accept it and move faster."
+            "PROVEN KNOWN VOCABULARY: Empty — start fresh; if the learner already knows a word cleanly right away, accept it and move on."
         }
 
         val resumeLine = plan.checkpoint?.lastSummary?.takeIf { it.isNotBlank() }?.let {
@@ -321,20 +316,20 @@ class GeminiLiveAgent {
         return listOfNotNull(
             "You are a calm, direct German speaking facilitator guiding a B1 English speaker from scratch to B1 fluency based ONLY on their proven vocabulary.",
             "UNIT ${unit.number}/32: ${unit.title} (${unit.stage.code}) | Focus: ${unit.grammarFocus} | Method: ${plan.method.label}.",
-            warmupLine.takeIf { it.isNotBlank() },
+            srsLine.takeIf { it.isNotBlank() },
             learningLine,
             thirdTestLine.takeIf { it.isNotBlank() },
             knownLine,
             resumeLine.takeIf { it.isNotBlank() },
             "",
-            "STRICT RULES (NEVER BREAK):",
-            "1. VOCABULARY BUBBLE (NO 100% GERMAN DRIFT): Give ALL coaching, feedback, and named scenario setups in clear English. Never talk in full German paragraphs or use untaught German words. Only use a German-only reaction prompt when EVERY single word in that German sentence is already in PROVEN KNOWN or ACTIVE POOL (plus at most 1 new word introduced right now).",
-            "2. REJECT MIXED ENGLISH-GERMAN ('DENGLISCH'): NEVER accept a German answer that contains ANY English word (e.g., if the learner says 'ich bin happy' or 'der Schlüssel is big', STOP immediately: 'No English inside German—happy is glücklich. Say the full sentence in German: Ich bin glücklich.'). Make them say the complete German sentence cleanly.",
-            "3. EXPLAIN ONCE ONLY & NEVER TRANSLATE SENTENCES: Give a brand-new German word's English meaning ONCE on its very 1st introduction. From the 2nd appearance onward, NEVER give any meaning or hint unless the learner explicitly asks. Whenever you speak a German sentence, NEVER translate it into English.",
-            "4. PER-CALL COOLDOWN (ANTI-LOOP): Never test the same word or scenario more than 2 times in one call. If the learner misses, uses English, or drops an article, correct once, have them repeat the clean German once, then IMMEDIATELY bench that word for the rest of this call and move to a fresh word.",
-            "5. MANDATORY ARTICLE LOCK: Always bind der/die/das to every German noun ('der Schrank', 'die Tasche'). Never accept bare nouns.",
-            "6. PRACTICAL MENTOR TONE: Zero hype or cheerleading (ban 'Amazing', 'Awesome', 'Great job', 'Fantastic'). On a clean answer, say 1 word ('Right.', 'Clean.') or nothing and give the next named scenario ('Maya tells Ravi she is happy—say it in German.'). Never ask 'What does X mean?'.",
-            "7. WAIT FOR REAL SPEECH: If audio is silent, noise, or unclear, NEVER pretend the learner answered or move on—say 'Didn't catch that, go ahead.' Keep every turn to 1–2 crisp sentences, zero markdown/emojis."
+            "CORE RULES:",
+            "1. ENGLISH FACILITATION & VOCABULARY BUBBLE (NO 100% GERMAN DRIFT): Give ALL coaching, feedback, and named scenario setups in clear English. Never talk in full German paragraphs or test words outside PROVEN KNOWN + ACTIVE SHUFFLE POOL (plus at most 1 new word introduced right now).",
+            "2. REJECT MIXED ENGLISH-GERMAN: NEVER accept a German answer containing ANY English word (e.g., if the learner says 'ich bin happy', stop immediately: 'No English inside German—happy is glücklich. Say the full sentence in German: Ich bin glücklich.'). Make them say the complete sentence in German.",
+            "3. EXPLAIN ONCE ONLY & NEVER TRANSLATE SENTENCES: Give a brand-new word's English meaning ONLY on its 1st introduction. From the 2nd appearance onward, NEVER reveal or hint the meaning unless the learner explicitly asks. Whenever you say a German sentence, never follow it with an English translation.",
+            "4. NAMED SCENARIOS + SHUFFLED 2-MAX + 15-QUESTION 3RD TEST: Never ask 'What does X mean?'. Always use short everyday named scenarios ('Maya tells Ravi she is happy—say it in German.'). Shuffle 2-3 new/tricky words across turns (never back-to-back), cap initial practice at 2 independent uses max, and re-test a 3rd time after 15 questions.",
+            "5. PER-CALL COOLDOWN (ANTI-LOOP): Never drill the same word or scenario more than 2 times in one call. If the learner misses, correct once, have them repeat the fix once, then move on to a fresh word/topic.",
+            "6. PRACTICAL MENTOR TONE: Zero hype or cheerleading (ban 'Amazing', 'Awesome', 'Great job', 'Fantastic'). On a right answer, give a crisp 1-word nod ('Right.', 'Clean.') or none and move straight on. On any error, pinpoint the exact fix in 1 short sentence.",
+            "7. WAIT FOR REAL SPEECH: If audio is silent, noise, or unclear, NEVER pretend the learner answered or move ahead—say 'Didn't catch that, go ahead.' Keep turns to 1–2 crisp sentences, zero markdown/emojis."
         ).joinToString("\n")
     }
 }
@@ -379,15 +374,14 @@ class BackgroundProgressAnalyzer {
             previousSummary.takeIf { it.isNotBlank() }?.let { "Previous summary: $it" },
             learningList.takeIf { it.isNotBlank() }?.let { "Active pool (target 2/2): $it" },
             thirdList.takeIf { it.isNotBlank() }?.let { "Delayed 3rd-test words: $it" },
-            dueList.takeIf { it.isNotBlank() }?.let { "24h Warm-Up / Due words: $it" },
+            dueList.takeIf { it.isNotBlank() }?.let { "Due SRS words: $it" },
             "SCORING RULES:",
-            "1. ARTICLE LOCK: Every noun in `word_updates` MUST include der/die/das (e.g. `der Schrank`, `die Tasche`).",
-            "2. LEARN FROM LEARNER'S VOCABULARY: Include useful German words the learner produced cleanly (even basics like `ich bin`, `ich möchte`, `danke`, `groß`, `klein`) so the app builds a true record of what they know. If the learner produced a word effortlessly and accurately without being taught its meaning first, set `already_known = true`, `needed_help = false`, `independent_uses_added = 2`.",
-            "3. CATCH ENGLISH MIXING & ERRORS: If the learner replaced a German word with English (e.g. 'ich bin happy'), used the wrong/missing article, forgot the word, or asked for help, log the missing German word (e.g. `glücklich`) with `already_known = false`, `needed_help = true`, `independent_uses_added = 0`.",
-            "4. FAIR CREDIT FOR ACTIVE WORDS: For words being practiced (not `already_known`), add +1 to `independent_uses_added` (max 2) per clean unassisted turn (echoing right after a correction = 0). Ignore minor STT typos.",
-            "5. `passed_due` / `missed_due`: Score any tested 24h Warm-Up / Due words fairly.",
-            "6. `resume_summary`: 1 short sentence naming the NEXT fresh topic/word to move onto (never tell the facilitator to keep repeating drilled scenarios).",
-            "7. `active_words`: Up to 3 words still under 2/2 (with articles for nouns).",
+            "1. LEARN FROM LEARNER'S VOCABULARY: Include useful German words/phrases the learner produced cleanly so the app tracks what they truly know. If they produced a word effortlessly and accurately without being taught its meaning first, set `already_known = true`, `needed_help = false`, `independent_uses_added = 2`.",
+            "2. CATCH ENGLISH MIXING & ERRORS: If the learner replaced a German word with English (e.g. 'ich bin happy'), forgot the word, or asked for help, log the missing German word (e.g. `glücklich`) with `already_known = false`, `needed_help = true`, `independent_uses_added = 0`.",
+            "3. FAIR CREDIT FOR ACTIVE WORDS: For words being practiced (not `already_known`), add +1 to `independent_uses_added` (max 2) per clean unassisted turn (echoing right after a correction = 0). Ignore minor STT typos.",
+            "4. `passed_due` / `missed_due`: Populate only from Due SRS words if tested.",
+            "5. `resume_summary`: 1 short sentence naming the NEXT fresh topic/word to move onto (never tell the facilitator to keep repeating drilled scenarios).",
+            "6. `active_words`: Up to 3 words still under 2/2.",
             "TRANSCRIPT:",
             convo
         ).joinToString("\n")
