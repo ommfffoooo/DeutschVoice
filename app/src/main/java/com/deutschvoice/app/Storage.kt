@@ -8,10 +8,280 @@ class AppStorage(context: Context) {
     private val prefs = context.getSharedPreferences("deutsch_live_b1_prefs", Context.MODE_PRIVATE)
     private val dayMs = 24L * 60L * 60L * 1000L
 
+    companion object {
+        val BASELINE_KNOWN_WORDS: List<Pair<String, String>> = listOf(
+            "hallo" to "hello",
+            "Moin" to "hello",
+            "Servus" to "hello",
+            "Tag" to "day, hi",
+            "Guten Morgen" to "good morning",
+            "Guten Tag" to "good day, good afternoon",
+            "Guten Abend" to "good evening",
+            "Gute Nacht" to "good night",
+            "tschüss" to "bye",
+            "bis bald" to "see you soon",
+            "bitte" to "please",
+            "danke" to "thank you",
+            "dankeschön" to "thank you very much",
+            "ja" to "yes",
+            "nein" to "no",
+            "freut mich" to "nice to meet you",
+            "wie geht's" to "how are you",
+            "es geht" to "I'm okay, it's going alright",
+            "so lala" to "so-so, okay",
+            "gern" to "gladly",
+            "ich" to "I",
+            "du" to "you",
+            "er" to "he",
+            "sie" to "she, they",
+            "es" to "it",
+            "mein" to "my",
+            "meine" to "my (feminine)",
+            "dein" to "your",
+            "und" to "and",
+            "und du" to "and you",
+            "oder" to "or",
+            "mit" to "with",
+            "in" to "in",
+            "auch" to "also",
+            "nicht" to "not",
+            "nie" to "never",
+            "oft" to "often",
+            "hier" to "here",
+            "da drüben" to "over there",
+            "links" to "on the left",
+            "rechts" to "on the right",
+            "ein wenig" to "a little, a bit",
+            "der" to "the",
+            "die" to "the",
+            "das" to "the, that, this",
+            "ein" to "a",
+            "eine" to "a",
+            "eins" to "one",
+            "zwei" to "two",
+            "was" to "what",
+            "wie" to "how",
+            "wo ist" to "where is",
+            "das ist" to "that is, it is",
+            "ist" to "is",
+            "bist" to "are",
+            "ich bin" to "I am",
+            "du bist" to "you are",
+            "bist du" to "are you",
+            "er ist" to "he is",
+            "sie ist" to "she is",
+            "ich habe" to "I have",
+            "du hast" to "you have",
+            "hast du" to "do you have",
+            "ich komme" to "I come",
+            "ich komme aus" to "I come from",
+            "ich wohne" to "I live",
+            "wohne" to "live",
+            "ich arbeite als" to "I work as",
+            "ich spreche" to "I speak",
+            "ich esse" to "I eat",
+            "du isst" to "you eat",
+            "ich trinke" to "I drink",
+            "ich nehme" to "I take, I'll take",
+            "du nimmst" to "you take",
+            "ich trage" to "I wear, I am wearing",
+            "du trägst" to "you wear",
+            "machen" to "to make, do",
+            "spielen" to "to play",
+            "wandern" to "to hike, travel",
+            "joggen" to "to jog",
+            "schwimmen" to "to swim",
+            "gut" to "good, well",
+            "schön" to "beautiful, nice",
+            "nett" to "nice, kind",
+            "lustig" to "funny, cheerful",
+            "groß" to "big, large",
+            "klein" to "small, little",
+            "alt" to "old",
+            "frisch" to "fresh",
+            "lecker" to "delicious, tasty",
+            "billig" to "cheap",
+            "hungrig" to "hungry",
+            "satt" to "full (not hungry)",
+            "sportlich" to "athletic",
+            "blau" to "blue",
+            "dunkel" to "dark",
+            "hell" to "bright",
+            "perfekt" to "perfect",
+            "streng" to "strict",
+            "Familie" to "family",
+            "Mutter" to "mother",
+            "Mama" to "mom",
+            "Mutti" to "mom",
+            "Vater" to "father",
+            "Papa" to "dad",
+            "Vati" to "daddy",
+            "Bruder" to "brother",
+            "Brüder" to "brothers",
+            "Schwester" to "sister",
+            "Schwestern" to "sisters",
+            "Schwesterntag" to "Sister's Day",
+            "Tochter" to "daughter",
+            "Sohn" to "son",
+            "Kind" to "child",
+            "Einzelkind" to "single child",
+            "Baby" to "baby",
+            "Oma" to "granny",
+            "Opa" to "grandpa",
+            "Oma-Opa-Tage" to "national grandma day",
+            "Mann" to "man, husband",
+            "Frau" to "woman, Mrs., Ms.",
+            "Herr" to "Mr., Sir",
+            "Lehrer" to "teacher",
+            "Lehrerin" to "female teacher",
+            "Bäcker" to "baker",
+            "Bäckerin" to "female baker",
+            "Verkäufer" to "salesman, seller",
+            "Verkäuferin" to "saleswoman",
+            "Arzt" to "male doctor",
+            "Ärztin" to "female doctor",
+            "Ingenieur" to "male engineer",
+            "Ingenieurin" to "female engineer",
+            "Autor" to "author",
+            "Autorin" to "female author",
+            "Musiker" to "musician",
+            "Kaffee" to "coffee",
+            "Tee" to "tea",
+            "Wasser" to "water",
+            "Milch" to "milk",
+            "Zucker" to "sugar",
+            "Saft" to "juice",
+            "Bier" to "beer",
+            "dunkles Bier" to "dark beer",
+            "Brot" to "bread",
+            "Brötchen" to "bread rolls",
+            "Butter" to "butter",
+            "Käse" to "cheese",
+            "Wurst" to "sausage",
+            "Currywurst" to "curried sausage",
+            "Schnitzel" to "schnitzel",
+            "Pizza" to "pizza",
+            "Hamburger" to "hamburger",
+            "Pommes" to "fries",
+            "Bratkartoffeln" to "fried potatoes",
+            "Salat" to "salad",
+            "Kartoffelsalat" to "potato salad",
+            "Suppe" to "soup",
+            "Reis" to "rice",
+            "Milchreis" to "rice pudding",
+            "Banane" to "banana",
+            "Kekse" to "cookies",
+            "Schokolade" to "chocolate",
+            "Kaffee und Kuchen" to "coffee and cake",
+            "Kaffeeklatsch" to "gossip gathering over coffee",
+            "Frühstück" to "breakfast",
+            "zum Frühstück" to "for breakfast",
+            "zum Mittagessen" to "for lunch",
+            "zum Abendessen" to "for dinner",
+            "Tag des Brotes" to "Day of Bread",
+            "Haus" to "house",
+            "Zimmer" to "room",
+            "Wohnzimmer" to "living room",
+            "Schlafzimmer" to "bedroom",
+            "Esszimmer" to "dining room",
+            "Badezimmer" to "bathroom",
+            "Arbeitszimmer" to "study room",
+            "Küche" to "kitchen",
+            "Garten" to "garden",
+            "Tisch" to "table",
+            "Stuhl" to "chair",
+            "Sofa" to "sofa",
+            "Bett" to "bed",
+            "Schrank" to "cupboard",
+            "Jacke" to "jacket",
+            "Lederjacke" to "leather jacket",
+            "Winterjacke" to "winter jacket",
+            "Hemd" to "shirt",
+            "Hemden" to "shirts",
+            "Kleid" to "dress",
+            "Kleider" to "dresses",
+            "Hund" to "dog",
+            "Hunde" to "dogs",
+            "Katze" to "cat",
+            "Katzen" to "cats",
+            "Katzenkuscheln" to "cat cuddles",
+            "Haustier" to "pet",
+            "Sport" to "sports, exercise",
+            "Yoga" to "yoga",
+            "Tennis" to "tennis",
+            "Fußball" to "soccer, football",
+            "Stadt" to "city",
+            "Park" to "park",
+            "Bahnhof" to "train station",
+            "U-Bahn" to "subway",
+            "Hotel" to "hotel",
+            "Café" to "café, coffee shop",
+            "das Restaurant" to "the restaurant",
+            "Bäckerei" to "bakery",
+            "Bibliothek" to "library",
+            "Kindergarten" to "preschool",
+            "Kleidergeschäft" to "clothing store",
+            "Schokoladenmuseum" to "chocolate museum",
+            "Oktoberfest" to "beer festival",
+            "Morgen" to "morning",
+            "Tage" to "days",
+            "Sprache" to "speech, language",
+            "Deutsch" to "German",
+            "Deutsche" to "German female",
+            "Deutscher" to "German male",
+            "Englisch" to "English language",
+            "Italienisch" to "Italian language",
+            "Spanisch" to "Spanish language",
+            "Deutschland" to "Germany",
+            "Österreich" to "Austria",
+            "Schweiz" to "Switzerland",
+            "Amerika" to "America",
+            "Amerikaner" to "American male",
+            "Amerikanerin" to "American female",
+            "Berlin" to "Berlin",
+            "München" to "Munich",
+            "London" to "London",
+            "Paris" to "Paris",
+            "Toronto" to "Toronto",
+            "Tokio" to "Tokyo"
+        )
+    }
+
+    init {
+        ensureBaselineSeeded()
+    }
+
+    fun ensureBaselineSeeded() {
+        val now = System.currentTimeMillis()
+        val existing = loadSrsPhrases().toMutableList()
+        val existingKeys = existing.map { it.german.lowercase() }.toHashSet()
+        var changed = false
+
+        for ((de, en) in BASELINE_KNOWN_WORDS) {
+            if (!existingKeys.contains(de.lowercase())) {
+                existing.add(
+                    SrsPhrase(
+                        german = de,
+                        english = en,
+                        independentUses = 3,
+                        secondUseAtQuestion = 0,
+                        box = 3,
+                        nextDueMs = now + 30L * dayMs
+                    )
+                )
+                existingKeys.add(de.lowercase())
+                changed = true
+            }
+        }
+        if (changed) {
+            saveSrsPhrases(sortPhrases(existing, getGlobalQuestionCount()))
+        }
+    }
+
     fun getApiKey(): String = prefs.getString("api_key", "") ?: ""
 
     fun saveApiKey(key: String) {
-        prefs.edit().putString("api_key", key.trim()).apply()
+        prefs.edit().putString("api_key", key.trim()).commit()
     }
 
     fun getMicMode(): MicMode {
@@ -20,14 +290,14 @@ class AppStorage(context: Context) {
     }
 
     fun saveMicMode(mode: MicMode) {
-        prefs.edit().putString("mic_mode", mode.name).apply()
+        prefs.edit().putString("mic_mode", mode.name).commit()
     }
 
     fun getGlobalQuestionCount(): Int = prefs.getInt("global_question_count", 0)
 
     fun addQuestionCount(delta: Int): Int {
         val next = getGlobalQuestionCount() + delta.coerceAtLeast(0)
-        prefs.edit().putInt("global_question_count", next).apply()
+        prefs.edit().putInt("global_question_count", next).commit()
         return next
     }
 
@@ -35,7 +305,7 @@ class AppStorage(context: Context) {
 
     fun addSpeakingSeconds(deltaSec: Int): Int {
         val next = getTotalSpeakingSeconds() + deltaSec.coerceAtLeast(0)
-        prefs.edit().putInt("total_speaking_sec", next).apply()
+        prefs.edit().putInt("total_speaking_sec", next).commit()
         return next
     }
 
@@ -53,6 +323,26 @@ class AppStorage(context: Context) {
         } catch (_: Exception) {
             emptyMap()
         }
+    }
+
+    /**
+     * Records spoken turns per unit immediately to disk so force-closing mid-call
+     * still advances unit progress after 6 total turns on that unit.
+     */
+    fun recordUnitTurn(unitId: String): Map<String, Int> {
+        val key = "unit_turns_$unitId"
+        val turns = prefs.getInt(key, 0) + 1
+        prefs.edit().putInt(key, turns).commit()
+        val runs = loadUnitRuns()
+        val currentRun = runs[unitId] ?: 0
+        val expectedRun = (turns / 6).coerceAtMost(3)
+        if (expectedRun > currentRun) {
+            val mutable = runs.toMutableMap()
+            mutable[unitId] = expectedRun
+            saveUnitRuns(mutable)
+            return mutable
+        }
+        return runs
     }
 
     fun incrementUnitRun(unitId: String): Map<String, Int> {
@@ -74,7 +364,7 @@ class AppStorage(context: Context) {
     private fun saveUnitRuns(map: Map<String, Int>) {
         val obj = JSONObject()
         map.forEach { (k, v) -> obj.put(k, v) }
-        prefs.edit().putString("unit_runs", obj.toString()).apply()
+        prefs.edit().putString("unit_runs", obj.toString()).commit()
     }
 
     fun loadSrsPhrases(): List<SrsPhrase> {
@@ -106,7 +396,7 @@ class AppStorage(context: Context) {
 
     private fun saveSrsPhrases(list: List<SrsPhrase>) {
         val arr = JSONArray()
-        list.take(500).forEach { p ->
+        list.take(800).forEach { p ->
             arr.put(
                 JSONObject().apply {
                     put("german", p.german)
@@ -118,8 +408,88 @@ class AppStorage(context: Context) {
                 }
             )
         }
-        prefs.edit().putString("srs_phrases", arr.toString()).apply()
+        prefs.edit().putString("srs_phrases", arr.toString()).commit()
     }
+
+    /**
+     * Synchronous local credit on every spoken turn so force-closing mid-call
+     * never loses active pool progress even if the async network analyzer is killed.
+     */
+    fun recordLocalTurnWords(userText: String, currentQuestionCount: Int): List<SrsPhrase> {
+        val cleanUser = userText.trim()
+        if (cleanUser.length < 2) return loadSrsPhrases()
+        val lowerUser = cleanUser.lowercase()
+        val list = loadSrsPhrases().toMutableList()
+        var changed = false
+
+        for (i in list.indices) {
+            val p = list[i]
+            if (p.isShortTermActive && lowerUser.contains(p.german.lowercase())) {
+                val nextUses = (p.independentUses + 1).coerceAtMost(2)
+                val stamp = if (nextUses == 2) currentQuestionCount else p.secondUseAtQuestion
+                list[i] = p.copy(independentUses = nextUses, secondUseAtQuestion = stamp)
+                changed = true
+            }
+        }
+        if (changed) {
+            val sorted = sortPhrases(list, currentQuestionCount)
+            saveSrsPhrases(sorted)
+            return sorted
+        }
+        return list
+    }
+
+    fun importKnownWords(rawText: String): List<SrsPhrase> {
+        val now = System.currentTimeMillis()
+        val qCount = getGlobalQuestionCount()
+        val list = loadSrsPhrases().toMutableList()
+        val lines = rawText.lines()
+            .map { it.trim().removePrefix("-").trim() }
+            .filter { it.isNotEmpty() }
+
+        for (line in lines) {
+            val parts = when {
+                line.contains("—") -> line.split("—", limit = 2)
+                line.contains(" - ") -> line.split(" - ", limit = 2)
+                line.contains("=") -> line.split("=", limit = 2)
+                line.contains("\t") -> line.split("\t", limit = 2)
+                else -> listOf(line, "")
+            }
+            val de = parts[0].trim()
+            val en = parts.getOrElse(1) { "" }.trim()
+            if (de.isEmpty()) continue
+
+            val idx = list.indexOfFirst { it.german.equals(de, ignoreCase = true) }
+            if (idx >= 0) {
+                val old = list[idx]
+                list[idx] = old.copy(
+                    english = en.ifBlank { old.english },
+                    independentUses = maxOf(old.independentUses, 3),
+                    box = maxOf(old.box, 3),
+                    nextDueMs = maxOf(old.nextDueMs, now + 14L * dayMs)
+                )
+            } else {
+                list.add(
+                    SrsPhrase(
+                        german = de,
+                        english = en,
+                        independentUses = 3,
+                        secondUseAtQuestion = qCount,
+                        box = 3,
+                        nextDueMs = now + 14L * dayMs
+                    )
+                )
+            }
+        }
+        val sorted = sortPhrases(list, qCount)
+        saveSrsPhrases(sorted)
+        return sorted
+    }
+
+    fun exportKnownWordsText(): String =
+        loadSrsPhrases().joinToString("\n") { p ->
+            if (p.english.isNotBlank()) "${p.german} — ${p.english}" else p.german
+        }
 
     fun markPhraseMastered(german: String): List<SrsPhrase> {
         val now = System.currentTimeMillis()
@@ -151,7 +521,6 @@ class AppStorage(context: Context) {
         val now = System.currentTimeMillis()
         val list = loadSrsPhrases().toMutableList()
 
-        // 1. Update standard SRS intervals for due mastered words
         for (i in list.indices) {
             val p = list[i]
             val wasMissed = missedDue.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
@@ -173,7 +542,6 @@ class AppStorage(context: Context) {
             }
         }
 
-        // 2. Dynamic vocabulary tracking (fast-track proven known + 2-max & 15q 3rd test)
         for (u in wordUpdates) {
             val cleanDe = u.german.trim()
             if (cleanDe.isEmpty()) continue
@@ -302,7 +670,7 @@ class AppStorage(context: Context) {
 
     fun saveCheckpoint(checkpoint: SessionCheckpoint) {
         val exArr = JSONArray()
-        checkpoint.recentExchanges.takeLast(4).forEach { line ->
+        checkpoint.recentExchanges.takeLast(6).forEach { line ->
             exArr.put(
                 JSONObject().apply {
                     put("isUser", line.isUser)
@@ -310,28 +678,38 @@ class AppStorage(context: Context) {
                 }
             )
         }
+        val fallbackSummary = checkpoint.lastSummary.ifBlank {
+            checkpoint.recentExchanges.lastOrNull()?.let { last ->
+                val speaker = if (last.isUser) "Learner" else "Facilitator"
+                "Continue right after $speaker said: \"${last.text.take(110)}\""
+            }.orEmpty()
+        }
         val obj = JSONObject().apply {
             put("unitId", checkpoint.unitId)
-            put("lastSummary", checkpoint.lastSummary)
-            put("activeWords", JSONArray(checkpoint.activeWords.take(4)))
+            put("lastSummary", fallbackSummary)
+            put("activeWords", JSONArray(checkpoint.activeWords.take(5)))
             put("recentExchanges", exArr)
             put("updatedAtMs", checkpoint.updatedAtMs)
         }
-        prefs.edit().putString("session_checkpoint", obj.toString()).apply()
+        prefs.edit().putString("session_checkpoint", obj.toString()).commit()
     }
 
     fun clearCheckpoint() {
-        prefs.edit().remove("session_checkpoint").apply()
+        prefs.edit().remove("session_checkpoint").commit()
     }
 
     fun resetProgress() {
-        prefs.edit()
+        val editor = prefs.edit()
             .remove("unit_runs")
             .remove("srs_phrases")
             .remove("global_question_count")
             .remove("total_speaking_sec")
             .remove("session_checkpoint")
             .remove("duolingo_position")
-            .apply()
+        for (u in BackgroundCurriculum.units) {
+            editor.remove("unit_turns_${u.id}")
+        }
+        editor.commit()
+        ensureBaselineSeeded()
     }
 }
