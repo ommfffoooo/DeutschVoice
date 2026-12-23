@@ -3,302 +3,29 @@ package com.deutschvoice.app
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.pow
 
 class AppStorage(context: Context) {
-    private val prefs = context.getSharedPreferences("deutsch_live_b1_prefs", Context.MODE_PRIVATE)
-    private val dayMs = 24L * 60L * 60L * 1000L
+    // Fresh namespace for clean new-app state; preserves only API key & mic mode from earlier builds
+    private val prefs = context.getSharedPreferences("deutsch_voice_v2_prefs", Context.MODE_PRIVATE)
+    private val legacyPrefs = context.getSharedPreferences("deutsch_live_b1_prefs", Context.MODE_PRIVATE)
 
-    companion object {
-        val BASELINE_KNOWN_WORDS: List<Pair<String, String>> = listOf(
-            "hallo" to "hello",
-            "Moin" to "hello",
-            "Servus" to "hello",
-            "Tag" to "day, hi",
-            "Guten Morgen" to "good morning",
-            "Guten Tag" to "good day, good afternoon",
-            "Guten Abend" to "good evening",
-            "Gute Nacht" to "good night",
-            "tschüss" to "bye",
-            "bis bald" to "see you soon",
-            "bitte" to "please",
-            "danke" to "thank you",
-            "dankeschön" to "thank you very much",
-            "ja" to "yes",
-            "nein" to "no",
-            "freut mich" to "nice to meet you",
-            "wie geht's" to "how are you",
-            "es geht" to "I'm okay, it's going alright",
-            "so lala" to "so-so, okay",
-            "gern" to "gladly",
-            "ich" to "I",
-            "du" to "you",
-            "er" to "he",
-            "sie" to "she, they",
-            "es" to "it",
-            "mein" to "my",
-            "meine" to "my (feminine)",
-            "dein" to "your",
-            "und" to "and",
-            "und du" to "and you",
-            "oder" to "or",
-            "mit" to "with",
-            "in" to "in",
-            "auch" to "also",
-            "nicht" to "not",
-            "nie" to "never",
-            "oft" to "often",
-            "hier" to "here",
-            "da drüben" to "over there",
-            "links" to "on the left",
-            "rechts" to "on the right",
-            "ein wenig" to "a little, a bit",
-            "der" to "the",
-            "die" to "the",
-            "das" to "the, that, this",
-            "ein" to "a",
-            "eine" to "a",
-            "eins" to "one",
-            "zwei" to "two",
-            "was" to "what",
-            "wie" to "how",
-            "wo ist" to "where is",
-            "das ist" to "that is, it is",
-            "ist" to "is",
-            "bist" to "are",
-            "ich bin" to "I am",
-            "du bist" to "you are",
-            "bist du" to "are you",
-            "er ist" to "he is",
-            "sie ist" to "she is",
-            "ich habe" to "I have",
-            "du hast" to "you have",
-            "hast du" to "do you have",
-            "ich komme" to "I come",
-            "ich komme aus" to "I come from",
-            "ich wohne" to "I live",
-            "wohne" to "live",
-            "ich arbeite als" to "I work as",
-            "ich spreche" to "I speak",
-            "ich esse" to "I eat",
-            "du isst" to "you eat",
-            "ich trinke" to "I drink",
-            "ich nehme" to "I take, I'll take",
-            "du nimmst" to "you take",
-            "ich trage" to "I wear, I am wearing",
-            "du trägst" to "you wear",
-            "machen" to "to make, do",
-            "spielen" to "to play",
-            "wandern" to "to hike, travel",
-            "joggen" to "to jog",
-            "schwimmen" to "to swim",
-            "gut" to "good, well",
-            "schön" to "beautiful, nice",
-            "nett" to "nice, kind",
-            "lustig" to "funny, cheerful",
-            "groß" to "big, large",
-            "klein" to "small, little",
-            "alt" to "old",
-            "frisch" to "fresh",
-            "lecker" to "delicious, tasty",
-            "billig" to "cheap",
-            "hungrig" to "hungry",
-            "satt" to "full (not hungry)",
-            "sportlich" to "athletic",
-            "blau" to "blue",
-            "dunkel" to "dark",
-            "hell" to "bright",
-            "perfekt" to "perfect",
-            "streng" to "strict",
-            "Familie" to "family",
-            "Mutter" to "mother",
-            "Mama" to "mom",
-            "Mutti" to "mom",
-            "Vater" to "father",
-            "Papa" to "dad",
-            "Vati" to "daddy",
-            "Bruder" to "brother",
-            "Brüder" to "brothers",
-            "Schwester" to "sister",
-            "Schwestern" to "sisters",
-            "Schwesterntag" to "Sister's Day",
-            "Tochter" to "daughter",
-            "Sohn" to "son",
-            "Kind" to "child",
-            "Einzelkind" to "single child",
-            "Baby" to "baby",
-            "Oma" to "granny",
-            "Opa" to "grandpa",
-            "Oma-Opa-Tage" to "national grandma day",
-            "Mann" to "man, husband",
-            "Frau" to "woman, Mrs., Ms.",
-            "Herr" to "Mr., Sir",
-            "Lehrer" to "teacher",
-            "Lehrerin" to "female teacher",
-            "Bäcker" to "baker",
-            "Bäckerin" to "female baker",
-            "Verkäufer" to "salesman, seller",
-            "Verkäuferin" to "saleswoman",
-            "Arzt" to "male doctor",
-            "Ärztin" to "female doctor",
-            "Ingenieur" to "male engineer",
-            "Ingenieurin" to "female engineer",
-            "Autor" to "author",
-            "Autorin" to "female author",
-            "Musiker" to "musician",
-            "Kaffee" to "coffee",
-            "Tee" to "tea",
-            "Wasser" to "water",
-            "Milch" to "milk",
-            "Zucker" to "sugar",
-            "Saft" to "juice",
-            "Bier" to "beer",
-            "dunkles Bier" to "dark beer",
-            "Brot" to "bread",
-            "Brötchen" to "bread rolls",
-            "Butter" to "butter",
-            "Käse" to "cheese",
-            "Wurst" to "sausage",
-            "Currywurst" to "curried sausage",
-            "Schnitzel" to "schnitzel",
-            "Pizza" to "pizza",
-            "Hamburger" to "hamburger",
-            "Pommes" to "fries",
-            "Bratkartoffeln" to "fried potatoes",
-            "Salat" to "salad",
-            "Kartoffelsalat" to "potato salad",
-            "Suppe" to "soup",
-            "Reis" to "rice",
-            "Milchreis" to "rice pudding",
-            "Banane" to "banana",
-            "Kekse" to "cookies",
-            "Schokolade" to "chocolate",
-            "Kaffee und Kuchen" to "coffee and cake",
-            "Kaffeeklatsch" to "gossip gathering over coffee",
-            "Frühstück" to "breakfast",
-            "zum Frühstück" to "for breakfast",
-            "zum Mittagessen" to "for lunch",
-            "zum Abendessen" to "for dinner",
-            "Tag des Brotes" to "Day of Bread",
-            "Haus" to "house",
-            "Zimmer" to "room",
-            "Wohnzimmer" to "living room",
-            "Schlafzimmer" to "bedroom",
-            "Esszimmer" to "dining room",
-            "Badezimmer" to "bathroom",
-            "Arbeitszimmer" to "study room",
-            "Küche" to "kitchen",
-            "Garten" to "garden",
-            "Tisch" to "table",
-            "Stuhl" to "chair",
-            "Sofa" to "sofa",
-            "Bett" to "bed",
-            "Schrank" to "cupboard",
-            "Jacke" to "jacket",
-            "Lederjacke" to "leather jacket",
-            "Winterjacke" to "winter jacket",
-            "Hemd" to "shirt",
-            "Hemden" to "shirts",
-            "Kleid" to "dress",
-            "Kleider" to "dresses",
-            "Hund" to "dog",
-            "Hunde" to "dogs",
-            "Katze" to "cat",
-            "Katzen" to "cats",
-            "Katzenkuscheln" to "cat cuddles",
-            "Haustier" to "pet",
-            "Sport" to "sports, exercise",
-            "Yoga" to "yoga",
-            "Tennis" to "tennis",
-            "Fußball" to "soccer, football",
-            "Stadt" to "city",
-            "Park" to "park",
-            "Bahnhof" to "train station",
-            "U-Bahn" to "subway",
-            "Hotel" to "hotel",
-            "Café" to "café, coffee shop",
-            "das Restaurant" to "the restaurant",
-            "Bäckerei" to "bakery",
-            "Bibliothek" to "library",
-            "Kindergarten" to "preschool",
-            "Kleidergeschäft" to "clothing store",
-            "Schokoladenmuseum" to "chocolate museum",
-            "Oktoberfest" to "beer festival",
-            "Morgen" to "morning",
-            "Tage" to "days",
-            "Sprache" to "speech, language",
-            "Deutsch" to "German",
-            "Deutsche" to "German female",
-            "Deutscher" to "German male",
-            "Englisch" to "English language",
-            "Italienisch" to "Italian language",
-            "Spanisch" to "Spanish language",
-            "Deutschland" to "Germany",
-            "Österreich" to "Austria",
-            "Schweiz" to "Switzerland",
-            "Amerika" to "America",
-            "Amerikaner" to "American male",
-            "Amerikanerin" to "American female",
-            "Berlin" to "Berlin",
-            "München" to "Munich",
-            "London" to "London",
-            "Paris" to "Paris",
-            "Toronto" to "Toronto",
-            "Tokio" to "Tokyo"
-        )
-    }
-
-    init {
-        ensureBaselineSeeded()
-    }
-
-    fun ensureBaselineSeeded() {
-        val now = System.currentTimeMillis()
-        val existing = loadSrsPhrases().toMutableList()
-        val existingKeys = existing.map { it.german.lowercase() }.toHashSet()
-        var changed = false
-
-        for ((de, en) in BASELINE_KNOWN_WORDS) {
-            if (!existingKeys.contains(de.lowercase())) {
-                existing.add(
-                    SrsPhrase(
-                        german = de,
-                        english = en,
-                        independentUses = 3,
-                        secondUseAtQuestion = 0,
-                        box = 3,
-                        nextDueMs = now + 30L * dayMs
-                    )
-                )
-                existingKeys.add(de.lowercase())
-                changed = true
-            }
-        }
-        if (changed) {
-            saveSrsPhrases(sortPhrases(existing, getGlobalQuestionCount()))
-        }
-    }
-
-    fun getApiKey(): String = prefs.getString("api_key", "") ?: ""
+    fun getApiKey(): String =
+        prefs.getString("api_key", null)?.takeIf { it.isNotBlank() }
+            ?: legacyPrefs.getString("api_key", "") ?: ""
 
     fun saveApiKey(key: String) {
         prefs.edit().putString("api_key", key.trim()).commit()
     }
 
     fun getMicMode(): MicMode {
-        val raw = prefs.getString("mic_mode", MicMode.TAP_TO_TALK.name)
+        val raw = prefs.getString("mic_mode", null)
+            ?: legacyPrefs.getString("mic_mode", MicMode.TAP_TO_TALK.name)
         return MicMode.entries.firstOrNull { it.name == raw } ?: MicMode.TAP_TO_TALK
     }
 
     fun saveMicMode(mode: MicMode) {
         prefs.edit().putString("mic_mode", mode.name).commit()
-    }
-
-    fun getGlobalQuestionCount(): Int = prefs.getInt("global_question_count", 0)
-
-    fun addQuestionCount(delta: Int): Int {
-        val next = getGlobalQuestionCount() + delta.coerceAtLeast(0)
-        prefs.edit().putInt("global_question_count", next).commit()
-        return next
     }
 
     fun getTotalSpeakingSeconds(): Int = prefs.getInt("total_speaking_sec", 0)
@@ -326,8 +53,8 @@ class AppStorage(context: Context) {
     }
 
     /**
-     * Records spoken turns per unit immediately to disk so force-closing mid-call
-     * still advances unit progress after 6 total turns on that unit.
+     * Advances unit phases synchronously after every 6 spoken turns on that unit
+     * so force-closing mid-session still preserves lesson progression.
      */
     fun recordUnitTurn(unitId: String): Map<String, Int> {
         val key = "unit_turns_$unitId"
@@ -367,8 +94,8 @@ class AppStorage(context: Context) {
         prefs.edit().putString("unit_runs", obj.toString()).commit()
     }
 
-    fun loadSrsPhrases(): List<SrsPhrase> {
-        val raw = prefs.getString("srs_phrases", null) ?: return emptyList()
+    fun loadVocabWords(): List<VocabWord> {
+        val raw = prefs.getString("vocab_words", null) ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
             buildList {
@@ -377,13 +104,14 @@ class AppStorage(context: Context) {
                     val de = o.optString("german", "").trim()
                     if (de.isNotEmpty()) {
                         add(
-                            SrsPhrase(
+                            VocabWord(
                                 german = de,
                                 english = o.optString("english", ""),
-                                independentUses = o.optInt("independentUses", 0).coerceAtLeast(0),
-                                secondUseAtQuestion = o.optInt("secondUseAtQuestion", 0).coerceAtLeast(0),
-                                box = o.optInt("box", 1).coerceIn(1, 5),
-                                nextDueMs = o.optLong("nextDueMs", 0L)
+                                halfLifeHours = o.optDouble("halfLifeHours", 6.0).coerceIn(1.0, 720.0),
+                                correctCount = o.optInt("correctCount", 0).coerceAtLeast(0),
+                                incorrectCount = o.optInt("incorrectCount", 0).coerceAtLeast(0),
+                                lastReviewedMs = o.optLong("lastReviewedMs", 0L),
+                                isUserAdded = o.optBoolean("isUserAdded", false)
                             )
                         )
                     }
@@ -394,242 +122,208 @@ class AppStorage(context: Context) {
         }
     }
 
-    private fun saveSrsPhrases(list: List<SrsPhrase>) {
+    private fun saveVocabWords(list: List<VocabWord>) {
         val arr = JSONArray()
-        list.take(800).forEach { p ->
+        list.take(1000).forEach { w ->
             arr.put(
                 JSONObject().apply {
-                    put("german", p.german)
-                    put("english", p.english)
-                    put("independentUses", p.independentUses)
-                    put("secondUseAtQuestion", p.secondUseAtQuestion)
-                    put("box", p.box)
-                    put("nextDueMs", p.nextDueMs)
+                    put("german", w.german)
+                    put("english", w.english)
+                    put("halfLifeHours", w.halfLifeHours)
+                    put("correctCount", w.correctCount)
+                    put("incorrectCount", w.incorrectCount)
+                    put("lastReviewedMs", w.lastReviewedMs)
+                    put("isUserAdded", w.isUserAdded)
                 }
             )
         }
-        prefs.edit().putString("srs_phrases", arr.toString()).commit()
+        prefs.edit().putString("vocab_words", arr.toString()).commit()
     }
 
     /**
-     * Synchronous local credit on every spoken turn so force-closing mid-call
-     * never loses active pool progress even if the async network analyzer is killed.
+     * Imports user-provided known words (supports lines, comma-separated lists,
+     * or pairs like "Kaffee — coffee", "Kaffee - coffee", "Kaffee = coffee", "Kaffee: coffee").
      */
-    fun recordLocalTurnWords(userText: String, currentQuestionCount: Int): List<SrsPhrase> {
-        val cleanUser = userText.trim()
-        if (cleanUser.length < 2) return loadSrsPhrases()
-        val lowerUser = cleanUser.lowercase()
-        val list = loadSrsPhrases().toMutableList()
-        var changed = false
-
-        for (i in list.indices) {
-            val p = list[i]
-            if (p.isShortTermActive && lowerUser.contains(p.german.lowercase())) {
-                val nextUses = (p.independentUses + 1).coerceAtMost(2)
-                val stamp = if (nextUses == 2) currentQuestionCount else p.secondUseAtQuestion
-                list[i] = p.copy(independentUses = nextUses, secondUseAtQuestion = stamp)
-                changed = true
-            }
-        }
-        if (changed) {
-            val sorted = sortPhrases(list, currentQuestionCount)
-            saveSrsPhrases(sorted)
-            return sorted
-        }
-        return list
-    }
-
-    fun importKnownWords(rawText: String): List<SrsPhrase> {
+    fun importKnownWords(rawText: String): Pair<List<VocabWord>, Int> {
         val now = System.currentTimeMillis()
-        val qCount = getGlobalQuestionCount()
-        val list = loadSrsPhrases().toMutableList()
-        val lines = rawText.lines()
-            .map { it.trim().removePrefix("-").trim() }
+        val list = loadVocabWords().toMutableList()
+        var importedCount = 0
+
+        val rawLines = rawText.lines()
+            .map { it.trim().removePrefix("-").removePrefix("*").removePrefix("•").trim() }
             .filter { it.isNotEmpty() }
 
-        for (line in lines) {
-            val parts = when {
-                line.contains("—") -> line.split("—", limit = 2)
-                line.contains(" - ") -> line.split(" - ", limit = 2)
-                line.contains("=") -> line.split("=", limit = 2)
-                line.contains("\t") -> line.split("\t", limit = 2)
-                else -> listOf(line, "")
-            }
-            val de = parts[0].trim()
-            val en = parts.getOrElse(1) { "" }.trim()
-            if (de.isEmpty()) continue
+        val entries = buildList<Pair<String, String>> {
+            for (line in rawLines) {
+                val hasPairDelimiter = line.contains("—") ||
+                    line.contains(" - ") ||
+                    line.contains("=") ||
+                    line.contains(":") ||
+                    line.contains("\t")
 
+                if (!hasPairDelimiter && line.contains(",")) {
+                    line.split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .forEach { add(it to "") }
+                } else {
+                    val parts = when {
+                        line.contains("—") -> line.split("—", limit = 2)
+                        line.contains(" - ") -> line.split(" - ", limit = 2)
+                        line.contains("=") -> line.split("=", limit = 2)
+                        line.contains(":") -> line.split(":", limit = 2)
+                        line.contains("\t") -> line.split("\t", limit = 2)
+                        else -> listOf(line, "")
+                    }
+                    val de = parts[0].trim()
+                    val en = parts.getOrElse(1) { "" }.trim()
+                    if (de.isNotEmpty()) add(de to en)
+                }
+            }
+        }
+
+        for ((de, en) in entries) {
             val idx = list.indexOfFirst { it.german.equals(de, ignoreCase = true) }
             if (idx >= 0) {
                 val old = list[idx]
                 list[idx] = old.copy(
                     english = en.ifBlank { old.english },
-                    independentUses = maxOf(old.independentUses, 3),
-                    box = maxOf(old.box, 3),
-                    nextDueMs = maxOf(old.nextDueMs, now + 14L * dayMs)
+                    halfLifeHours = maxOf(old.halfLifeHours, 168.0),
+                    correctCount = maxOf(old.correctCount, 3),
+                    lastReviewedMs = now,
+                    isUserAdded = true
                 )
             } else {
                 list.add(
-                    SrsPhrase(
+                    VocabWord(
                         german = de,
                         english = en,
-                        independentUses = 3,
-                        secondUseAtQuestion = qCount,
-                        box = 3,
-                        nextDueMs = now + 14L * dayMs
+                        halfLifeHours = 168.0, // 7-day initial half-life
+                        correctCount = 3,
+                        incorrectCount = 0,
+                        lastReviewedMs = now,
+                        isUserAdded = true
+                    )
+                )
+            }
+            importedCount++
+        }
+
+        val sorted = sortWords(list, now)
+        saveVocabWords(sorted)
+        return sorted to importedCount
+    }
+
+    fun exportKnownWordsText(): String =
+        loadVocabWords().joinToString("\n") { w ->
+            if (w.english.isNotBlank()) "${w.german} — ${w.english}" else w.german
+        }
+
+    fun markWordKnown(german: String): List<VocabWord> {
+        val now = System.currentTimeMillis()
+        val updated = loadVocabWords().map { w ->
+            if (w.german.equals(german, ignoreCase = true)) {
+                w.copy(
+                    halfLifeHours = maxOf(w.halfLifeHours, 168.0),
+                    correctCount = maxOf(w.correctCount, 3),
+                    lastReviewedMs = now,
+                    isUserAdded = true
+                )
+            } else {
+                w
+            }
+        }
+        val sorted = sortWords(updated, now)
+        saveVocabWords(sorted)
+        return sorted
+    }
+
+    fun removeWord(german: String): List<VocabWord> {
+        val updated = loadVocabWords().filterNot { it.german.equals(german, ignoreCase = true) }
+        saveVocabWords(updated)
+        return updated
+    }
+
+    /**
+     * Updates word memory strength using Half-Life Regression rules:
+     * correct recalls stretch half-life (×2 up to 30 days), misses compress it (×0.5 down to 3h).
+     */
+    fun applyHlrUpdate(updates: List<WordProgressUpdate>): List<VocabWord> {
+        if (updates.isEmpty()) return loadVocabWords()
+        val now = System.currentTimeMillis()
+        val list = loadVocabWords().toMutableList()
+
+        for (u in updates) {
+            val cleanDe = u.german.trim()
+            if (cleanDe.isEmpty()) continue
+            val correct = u.correctAttempts.coerceIn(0, 3)
+            val missed = u.missedAttempts.coerceIn(0, 3)
+            val idx = list.indexOfFirst { it.german.equals(cleanDe, ignoreCase = true) }
+
+            if (idx >= 0) {
+                val old = list[idx]
+                var h = old.halfLifeHours
+                var c = old.correctCount
+                var m = old.incorrectCount
+
+                if (u.alreadyKnew && missed == 0) {
+                    h = maxOf(h, 96.0)
+                    c = maxOf(c + 1, 2)
+                } else {
+                    repeat(correct) {
+                        c++
+                        h = (h * 2.0).coerceAtMost(720.0)
+                    }
+                    repeat(missed) {
+                        m++
+                        h = (h * 0.5).coerceAtLeast(3.0)
+                    }
+                }
+
+                list[idx] = old.copy(
+                    english = u.english.ifBlank { old.english },
+                    halfLifeHours = h,
+                    correctCount = c,
+                    incorrectCount = m,
+                    lastReviewedMs = now,
+                    isUserAdded = if (missed > 0) false else old.isUserAdded
+                )
+            } else {
+                val initialHalfLife = when {
+                    u.alreadyKnew && missed == 0 -> 96.0
+                    missed > 0 -> 3.0
+                    correct > 0 -> (6.0 * 2.0.pow(correct.coerceAtMost(2))).coerceAtMost(24.0)
+                    else -> 6.0
+                }
+                list.add(
+                    0,
+                    VocabWord(
+                        german = cleanDe,
+                        english = u.english.trim(),
+                        halfLifeHours = initialHalfLife,
+                        correctCount = if (u.alreadyKnew && missed == 0) 2 else correct,
+                        incorrectCount = missed,
+                        lastReviewedMs = now,
+                        isUserAdded = false
                     )
                 )
             }
         }
-        val sorted = sortPhrases(list, qCount)
-        saveSrsPhrases(sorted)
+
+        val sorted = sortWords(list, now)
+        saveVocabWords(sorted)
         return sorted
     }
 
-    fun exportKnownWordsText(): String =
-        loadSrsPhrases().joinToString("\n") { p ->
-            if (p.english.isNotBlank()) "${p.german} — ${p.english}" else p.german
-        }
-
-    fun markPhraseMastered(german: String): List<SrsPhrase> {
-        val now = System.currentTimeMillis()
-        val qCount = getGlobalQuestionCount()
-        val updated = loadSrsPhrases().map { p ->
-            if (p.german.equals(german, ignoreCase = true)) {
-                p.copy(independentUses = 3, box = maxOf(p.box, 3), nextDueMs = now + 7L * dayMs)
-            } else {
-                p
-            }
-        }
-        val sorted = sortPhrases(updated, qCount)
-        saveSrsPhrases(sorted)
-        return sorted
-    }
-
-    fun removePhrase(german: String): List<SrsPhrase> {
-        val updated = loadSrsPhrases().filterNot { it.german.equals(german, ignoreCase = true) }
-        saveSrsPhrases(updated)
-        return updated
-    }
-
-    fun applyWordMasteryUpdate(
-        wordUpdates: List<WordMasteryUpdate>,
-        passedDue: List<String>,
-        missedDue: List<String>,
-        currentQuestionCount: Int
-    ): List<SrsPhrase> {
-        val now = System.currentTimeMillis()
-        val list = loadSrsPhrases().toMutableList()
-
-        for (i in list.indices) {
-            val p = list[i]
-            val wasMissed = missedDue.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
-            val wasPassed = passedDue.any { it.equals(p.german, ignoreCase = true) || p.german.contains(it, ignoreCase = true) }
-            list[i] = when {
-                wasMissed -> p.copy(independentUses = 1, secondUseAtQuestion = 0, box = 1, nextDueMs = now)
-                wasPassed -> {
-                    val nextBox = (p.box + 1).coerceAtMost(5)
-                    val days = when (nextBox) {
-                        1 -> 1L
-                        2 -> 3L
-                        3 -> 7L
-                        4 -> 14L
-                        else -> 30L
-                    }
-                    p.copy(independentUses = maxOf(p.independentUses, 3), box = nextBox, nextDueMs = now + days * dayMs)
-                }
-                else -> p
-            }
-        }
-
-        for (u in wordUpdates) {
-            val cleanDe = u.german.trim()
-            if (cleanDe.isEmpty()) continue
-            val added = u.independentUsesAdded.coerceIn(0, 2)
-            val idx = list.indexOfFirst { it.german.equals(cleanDe, ignoreCase = true) }
-
-            if (idx >= 0) {
-                val existing = list[idx]
-                when {
-                    u.alreadyKnown && !u.neededHelp -> {
-                        list[idx] = existing.copy(
-                            english = u.english.ifBlank { existing.english },
-                            independentUses = maxOf(existing.independentUses, 3),
-                            box = maxOf(existing.box, 2),
-                            nextDueMs = maxOf(existing.nextDueMs, now + 7L * dayMs)
-                        )
-                    }
-                    existing.isShortTermActive -> {
-                        val nextUses = (existing.independentUses + added).coerceAtMost(2)
-                        val stamp = if (nextUses == 2) currentQuestionCount else existing.secondUseAtQuestion
-                        list[idx] = existing.copy(
-                            english = u.english.ifBlank { existing.english },
-                            independentUses = nextUses,
-                            secondUseAtQuestion = stamp
-                        )
-                    }
-                    existing.isReadyForThirdTest(currentQuestionCount) -> {
-                        if (added > 0 && !u.neededHelp) {
-                            list[idx] = existing.copy(
-                                english = u.english.ifBlank { existing.english },
-                                independentUses = 3,
-                                box = 2,
-                                nextDueMs = now + 7L * dayMs
-                            )
-                        } else if (u.neededHelp && added == 0) {
-                            list[idx] = existing.copy(
-                                english = u.english.ifBlank { existing.english },
-                                independentUses = 1,
-                                secondUseAtQuestion = 0
-                            )
-                        }
-                    }
-                    else -> Unit
-                }
-            } else {
-                if (u.alreadyKnown && !u.neededHelp) {
-                    list.add(
-                        SrsPhrase(
-                            german = cleanDe,
-                            english = u.english.trim(),
-                            independentUses = 3,
-                            secondUseAtQuestion = currentQuestionCount,
-                            box = 2,
-                            nextDueMs = now + 7L * dayMs
-                        )
-                    )
-                } else {
-                    val initialUses = added.coerceAtMost(2)
-                    list.add(
-                        0,
-                        SrsPhrase(
-                            german = cleanDe,
-                            english = u.english.trim(),
-                            independentUses = initialUses,
-                            secondUseAtQuestion = if (initialUses == 2) currentQuestionCount else 0,
-                            box = 1,
-                            nextDueMs = now
-                        )
-                    )
-                }
-            }
-        }
-
-        val sorted = sortPhrases(list, currentQuestionCount)
-        saveSrsPhrases(sorted)
-        return sorted
-    }
-
-    private fun sortPhrases(list: List<SrsPhrase>, currentQuestionCount: Int): List<SrsPhrase> =
+    private fun sortWords(list: List<VocabWord>, nowMs: Long): List<VocabWord> =
         list.sortedWith(
-            compareBy<SrsPhrase> {
+            compareBy<VocabWord> {
                 when {
-                    it.isReadyForThirdTest(currentQuestionCount) -> 0
-                    it.isShortTermActive -> 1
-                    it.isWaitingForThirdTest(currentQuestionCount) -> 2
-                    else -> 3
+                    it.isDue(nowMs) -> 0
+                    it.isLearning -> 1
+                    else -> 2
                 }
-            }.thenBy { it.independentUses }
+            }.thenBy { it.recallProbability(nowMs) }
         )
 
     fun loadCheckpoint(): SessionCheckpoint? {
@@ -680,7 +374,7 @@ class AppStorage(context: Context) {
         }
         val fallbackSummary = checkpoint.lastSummary.ifBlank {
             checkpoint.recentExchanges.lastOrNull()?.let { last ->
-                val speaker = if (last.isUser) "Learner" else "Facilitator"
+                val speaker = if (last.isUser) "Learner" else "Tutor"
                 "Continue right after $speaker said: \"${last.text.take(110)}\""
             }.orEmpty()
         }
@@ -701,15 +395,12 @@ class AppStorage(context: Context) {
     fun resetProgress() {
         val editor = prefs.edit()
             .remove("unit_runs")
-            .remove("srs_phrases")
-            .remove("global_question_count")
+            .remove("vocab_words")
             .remove("total_speaking_sec")
             .remove("session_checkpoint")
-            .remove("duolingo_position")
         for (u in BackgroundCurriculum.units) {
             editor.remove("unit_turns_${u.id}")
         }
         editor.commit()
-        ensureBaselineSeeded()
     }
 }
