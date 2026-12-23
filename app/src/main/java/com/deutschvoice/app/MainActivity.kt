@@ -196,8 +196,7 @@ fun DeutschLiveVoiceScreen(
     var micMode by remember { mutableStateOf(storage.getMicMode()) }
 
     var unitRuns by remember { mutableStateOf(storage.loadUnitRuns()) }
-    var srsPhrases by remember { mutableStateOf(storage.loadSrsPhrases()) }
-    var globalQuestionCount by remember { mutableIntStateOf(storage.getGlobalQuestionCount()) }
+    var vocabWords by remember { mutableStateOf(storage.loadVocabWords()) }
     var checkpoint by remember { mutableStateOf(storage.loadCheckpoint()) }
     var totalSpeakingSec by remember { mutableIntStateOf(storage.getTotalSpeakingSeconds()) }
 
@@ -205,8 +204,7 @@ fun DeutschLiveVoiceScreen(
         mutableStateOf(
             BackgroundCurriculum.pickNextPlan(
                 unitRuns = unitRuns,
-                allPhrases = srsPhrases,
-                globalQuestionCount = globalQuestionCount,
+                allWords = vocabWords,
                 checkpoint = checkpoint
             )
         )
@@ -235,12 +233,11 @@ fun DeutschLiveVoiceScreen(
     val lastUserActivityMs = remember { AtomicLong(0L) }
     val lastRealMicSpeechMs = remember { AtomicLong(0L) }
 
-    LaunchedEffect(unitRuns, srsPhrases, globalQuestionCount, checkpoint, orbState) {
+    LaunchedEffect(unitRuns, vocabWords, checkpoint, orbState) {
         if (orbState == VoiceOrbState.IDLE) {
             activePlan = BackgroundCurriculum.pickNextPlan(
                 unitRuns = unitRuns,
-                allPhrases = srsPhrases,
-                globalQuestionCount = globalQuestionCount,
+                allWords = vocabWords,
                 checkpoint = checkpoint
             )
         }
@@ -269,7 +266,7 @@ fun DeutschLiveVoiceScreen(
                 ) {
                     aiRespondingFlag.set(true)
                     liveAgent.sendQuickNudge(
-                        "The learner replied: \"$heardSoFar\". Check for any English words inside German, give crisp English feedback, and immediately give the next prompt."
+                        "The learner replied: \"$heardSoFar\". Check for any English words inside German, give brief helpful English feedback, and continue with the next step."
                     )
                 }
             }
@@ -279,7 +276,7 @@ fun DeutschLiveVoiceScreen(
     fun saveImmediateRawCheckpoint() {
         if (sessionTranscript.isEmpty()) return
         val existing = storage.loadCheckpoint()?.takeIf { it.unitId == activePlan.unit.id }
-        val activePoolWords = srsPhrases.filter { it.isShortTermActive }.take(4).map { it.german }
+        val activePoolWords = vocabWords.filter { it.isLearning }.take(4).map { it.german }
         val cp = SessionCheckpoint(
             unitId = activePlan.unit.id,
             lastSummary = existing?.lastSummary.orEmpty(),
@@ -296,9 +293,6 @@ fun DeutschLiveVoiceScreen(
         if (u.length < 2 || u.none { it.isLetter() }) return
         sessionTranscript.add(TranscriptLine(isUser = true, text = u))
         spokenTurns++
-        val nextQ = storage.addQuestionCount(1)
-        globalQuestionCount = nextQ
-        srsPhrases = storage.recordLocalTurnWords(u, nextQ)
         unitRuns = storage.recordUnitTurn(activePlan.unit.id)
         saveImmediateRawCheckpoint()
     }
@@ -328,11 +322,10 @@ fun DeutschLiveVoiceScreen(
 
         val snapshotUnit = activePlan.unit
         val snapshotRecent = sessionTranscript.takeLast(6)
-        val snapshotQCount = globalQuestionCount
-        val livePhrases = srsPhrases
-        val currentLearning = livePhrases.filter { it.isShortTermActive }.take(8)
-        val currentThirdTests = livePhrases.filter { it.isReadyForThirdTest(snapshotQCount) }.take(5)
-        val currentDue = livePhrases.filter { it.isDue() }.take(5)
+        val liveWords = vocabWords
+        val currentLearning = liveWords.filter { it.isLearning }.take(8)
+        val currentDue = liveWords.filter { it.isDue() }.take(8)
+        val currentKnown = liveWords.filter { it.isKnown }.take(40)
         val prevSummary = checkpoint?.takeIf { it.unitId == snapshotUnit.id }?.lastSummary.orEmpty()
 
         persistScope.launch {
@@ -342,16 +335,11 @@ fun DeutschLiveVoiceScreen(
                     unit = snapshotUnit,
                     transcript = newSlice,
                     learningWords = currentLearning,
-                    delayedThirdTestWords = currentThirdTests,
-                    duePhrases = currentDue,
+                    dueWords = currentDue,
+                    knownWords = currentKnown,
                     previousSummary = prevSummary
                 )
-                val updatedPhrases = storage.applyWordMasteryUpdate(
-                    wordUpdates = analysis.wordUpdates,
-                    passedDue = analysis.passedDue,
-                    missedDue = analysis.missedDue,
-                    currentQuestionCount = snapshotQCount
-                )
+                val updatedWords = storage.applyHlrUpdate(analysis.wordUpdates)
                 val updatedCp = SessionCheckpoint(
                     unitId = snapshotUnit.id,
                     lastSummary = analysis.resumeSummary.ifBlank { prevSummary },
@@ -361,13 +349,12 @@ fun DeutschLiveVoiceScreen(
                 )
                 storage.saveCheckpoint(updatedCp)
                 withContext(Dispatchers.Main) {
-                    srsPhrases = updatedPhrases
+                    vocabWords = updatedWords
                     checkpoint = updatedCp
                     if (isFinal && orbState == VoiceOrbState.IDLE) {
                         activePlan = BackgroundCurriculum.pickNextPlan(
                             unitRuns = unitRuns,
-                            allPhrases = updatedPhrases,
-                            globalQuestionCount = globalQuestionCount,
+                            allWords = updatedWords,
                             checkpoint = updatedCp
                         )
                     }
@@ -391,8 +378,7 @@ fun DeutschLiveVoiceScreen(
         checkpoint = null
         val nextPlan = BackgroundCurriculum.pickNextPlan(
             unitRuns = updatedRuns,
-            allPhrases = srsPhrases,
-            globalQuestionCount = globalQuestionCount,
+            allWords = vocabWords,
             checkpoint = null
         )
         activePlan = nextPlan
@@ -430,7 +416,7 @@ fun DeutschLiveVoiceScreen(
             if (elapsed >= 8) {
                 totalSpeakingSec = storage.addSpeakingSeconds(elapsed)
             }
-            if (snapshotTurns >= 4 && !snapshotPlan.isSrsSession) {
+            if (snapshotTurns >= 4 && !snapshotPlan.isReviewSession) {
                 unitRuns = storage.incrementUnitRun(snapshotPlan.unit.id)
             }
             runBackgroundAnalysis(isFinal = true)
@@ -642,7 +628,7 @@ fun DeutschLiveVoiceScreen(
                             if (waitingCleanly && userBuffer.isEmpty() && !aiRespondingFlag.get()) {
                                 aiRespondingFlag.set(true)
                                 liveAgent.sendQuickNudge(
-                                    "Do not stop after short confirmation. Immediately give the next named scenario in English."
+                                    "Continue immediately with the next short teaching step or speaking prompt in clear English."
                                 )
                             }
                         }
@@ -683,8 +669,7 @@ fun DeutschLiveVoiceScreen(
                 delay(300)
                 activePlan = BackgroundCurriculum.pickNextPlan(
                     unitRuns = unitRuns,
-                    allPhrases = srsPhrases,
-                    globalQuestionCount = globalQuestionCount,
+                    allWords = vocabWords,
                     checkpoint = checkpoint
                 )
                 startLiveSession(nextMode)
@@ -896,16 +881,12 @@ fun DeutschLiveVoiceScreen(
 
                 Spacer(Modifier.height(6.dp))
 
-                val provenCount = srsPhrases.count { it.isMastered }
+                val knownCount = vocabWords.count { it.isKnown }
                 val subLabel = if (orbState == VoiceOrbState.IDLE) {
-                    val resumeWord = activePlan.checkpoint?.activeWords?.firstOrNull()
-                        ?: activePlan.learningWords.firstOrNull()?.let { "${it.german} (${it.independentUses}/2)" }
-                    if (activePlan.checkpoint != null && !resumeWord.isNullOrBlank()) {
-                        "Resume Unit ${activePlan.unit.number}: $resumeWord"
-                    } else if (activePlan.checkpoint != null) {
-                        "Resume: ${activePlan.unit.title}"
+                    if (activePlan.checkpoint != null) {
+                        "Resume Unit ${activePlan.unit.number}: ${activePlan.unit.title}"
                     } else {
-                        "${activePlan.unit.title} · $provenCount known words"
+                        "${activePlan.unit.title} · ${activePlan.phase.label} · $knownCount known"
                     }
                 } else {
                     val mins = sessionSeconds / 60
@@ -964,9 +945,10 @@ fun DeutschLiveVoiceScreen(
 
             if (orbState == VoiceOrbState.IDLE) {
                 Text(
-                    "Mode: ${micMode.label} (tap top pill to switch) · Zero → B1",
+                    "Learn first, practice smart · Tap top-left pill to add known words",
                     color = Color(0x66D4D4DA),
                     fontSize = 11.sp,
+                    textAlign = TextAlign.Center,
                     modifier = Modifier.padding(bottom = 14.dp)
                 )
             } else {
@@ -1013,7 +995,7 @@ fun DeutschLiveVoiceScreen(
                                 statusText = "Explaining..."
                             }
                             liveAgent.sendQuickNudge(
-                                "Explain the exact English meaning of that word briefly, then give me one quick try."
+                                "Explain that word or grammar rule clearly in English with one short example, then let me try again."
                             )
                         }
                     )
@@ -1093,9 +1075,9 @@ fun DeutschLiveVoiceScreen(
 
         if (showProgressSheet) {
             val masteredUnits = BackgroundCurriculum.units.count { (unitRuns[it.id] ?: 0) >= 3 }
-            val provenWordCount = srsPhrases.count { it.isMastered }
-            val ready3rdCount = srsPhrases.count { it.isReadyForThirdTest(globalQuestionCount) }
-            val learningWordCount = srsPhrases.count { it.isShortTermActive }
+            val knownCount = vocabWords.count { it.isKnown }
+            val dueCount = vocabWords.count { it.isDue() }
+            val learningCount = vocabWords.count { it.isLearning }
 
             GlassOverlaySheet(onDismiss = { showProgressSheet = false }) {
                 Column(
@@ -1118,6 +1100,11 @@ fun DeutschLiveVoiceScreen(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                    Text(
+                        "Phase: ${activePlan.phase.label}",
+                        color = CoolCyan,
+                        fontSize = 12.sp
+                    )
                     activePlan.checkpoint?.lastSummary?.takeIf { it.isNotBlank() }?.let { sum ->
                         Spacer(Modifier.height(3.dp))
                         Text("Resume: $sum", color = Color(0xFF86EFAC), fontSize = 12.sp)
@@ -1135,7 +1122,7 @@ fun DeutschLiveVoiceScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "${totalSpeakingSec / 60} min · $learningWordCount active · $ready3rdCount 3rd test · $provenWordCount known",
+                        "${totalSpeakingSec / 60} min · $learningCount learning · $dueCount due · $knownCount known",
                         color = TextMuted,
                         fontSize = 12.sp
                     )
@@ -1146,18 +1133,20 @@ fun DeutschLiveVoiceScreen(
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         GlassPill(
-                            label = if (showImportBox) "Hide Import" else "+ Add Words",
+                            label = if (showImportBox) "Hide Import" else "+ Add Known Words",
                             active = showImportBox,
                             onClick = { showImportBox = !showImportBox }
                         )
-                        GlassPill(
-                            label = "Copy Bank",
-                            onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("GermanVocab", storage.exportKnownWordsText()))
-                                importNotice = "Copied ${srsPhrases.size} words to clipboard."
-                            }
-                        )
+                        if (vocabWords.isNotEmpty()) {
+                            GlassPill(
+                                label = "Copy Bank",
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("GermanVocab", storage.exportKnownWordsText()))
+                                    importNotice = "Copied ${vocabWords.size} words to clipboard."
+                                }
+                            )
+                        }
                     }
 
                     if (showImportBox) {
@@ -1167,7 +1156,7 @@ fun DeutschLiveVoiceScreen(
                             onValueChange = { importDraft = it },
                             placeholder = {
                                 Text(
-                                    "Paste words (one per line, e.g. glücklich — happy)",
+                                    "Type or paste known words (comma or new line):\nKaffee — coffee\ndanke, bitte, Wasser",
                                     color = Color(0x73D4D4DA),
                                     fontSize = 12.sp
                                 )
@@ -1184,18 +1173,19 @@ fun DeutschLiveVoiceScreen(
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(95.dp)
+                                .height(105.dp)
                         )
                         Spacer(Modifier.height(6.dp))
                         GlassPill(
-                            label = "Save Imported Words",
+                            label = "Save Known Words",
                             active = true,
                             onClick = {
                                 if (importDraft.isNotBlank()) {
-                                    srsPhrases = storage.importKnownWords(importDraft)
+                                    val (updated, addedCount) = storage.importKnownWords(importDraft)
+                                    vocabWords = updated
                                     importDraft = ""
                                     showImportBox = false
-                                    importNotice = "Saved! Total known: ${srsPhrases.count { it.isMastered }}"
+                                    importNotice = "Saved $addedCount words. Total known: ${updated.count { it.isKnown }}"
                                 }
                             }
                         )
@@ -1225,52 +1215,58 @@ fun DeutschLiveVoiceScreen(
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        srsPhrases.take(120).forEach { p ->
-                            val (badgeText, badgeColor) = when {
-                                p.isMastered -> "✓ Known" to Color(0xFF86EFAC)
-                                p.isReadyForThirdTest(globalQuestionCount) -> "TEST 3/3" to AccentGreen
-                                p.isWaitingForThirdTest(globalQuestionCount) ->
-                                    "2/3 · ${p.questionsLeftUntilThirdTest(globalQuestionCount)}q" to CoolCyan
-                                else -> "${p.independentUses}/2" to WarmAmber
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    if (p.english.isNotBlank()) "${p.german} — ${p.english}" else p.german,
-                                    color = TextMain,
-                                    fontSize = 13.sp,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable {
-                                            if (!p.isMastered) {
-                                                srsPhrases = storage.markPhraseMastered(p.german)
-                                            }
-                                        }
-                                        .padding(vertical = 2.dp)
-                                )
+                        if (vocabWords.isEmpty()) {
+                            Text(
+                                "No words saved yet. Start speaking to learn naturally, or tap '+ Add Known Words' above anytime.",
+                                color = TextMuted,
+                                fontSize = 12.sp
+                            )
+                        } else {
+                            vocabWords.take(120).forEach { w ->
+                                val (badgeText, badgeColor) = when {
+                                    w.isDue() -> "Review · ${w.strengthPercent()}%" to WarmAmber
+                                    w.isKnown -> "✓ ${w.strengthPercent()}%" to Color(0xFF86EFAC)
+                                    else -> "Learning · ${w.strengthPercent()}%" to CoolCyan
+                                }
                                 Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        badgeText,
-                                        color = badgeColor,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        "×",
-                                        color = TextMuted,
-                                        fontSize = 16.sp,
+                                        if (w.english.isNotBlank()) "${w.german} — ${w.english}" else w.german,
+                                        color = TextMain,
+                                        fontSize = 13.sp,
                                         modifier = Modifier
+                                            .weight(1f)
                                             .clickable {
-                                                srsPhrases = storage.removePhrase(p.german)
+                                                if (!w.isKnown) {
+                                                    vocabWords = storage.markWordKnown(w.german)
+                                                }
                                             }
-                                            .padding(horizontal = 4.dp)
+                                            .padding(vertical = 2.dp)
                                     )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            badgeText,
+                                            color = badgeColor,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            "×",
+                                            color = TextMuted,
+                                            fontSize = 16.sp,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    vocabWords = storage.removeWord(w.german)
+                                                }
+                                                .padding(horizontal = 4.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1297,10 +1293,10 @@ fun DeutschLiveVoiceScreen(
                             onClick = {
                                 storage.resetProgress()
                                 unitRuns = emptyMap()
-                                srsPhrases = storage.loadSrsPhrases()
-                                globalQuestionCount = 0
+                                vocabWords = emptyList()
                                 checkpoint = null
                                 totalSpeakingSec = 0
+                                importNotice = ""
                             }
                         )
                     }
