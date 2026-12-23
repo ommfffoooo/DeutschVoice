@@ -195,7 +195,7 @@ fun DeutschLiveVoiceScreen(
     var showCaptions by remember { mutableStateOf(true) }
     var micMode by remember { mutableStateOf(storage.getMicMode()) }
 
-    var unitRuns by remember { mutableStateOf(storage.loadUnitRuns()) }
+    var unitProgressMap by remember { mutableStateOf(storage.loadUnitProgressMap()) }
     var vocabWords by remember { mutableStateOf(storage.loadVocabWords()) }
     var checkpoint by remember { mutableStateOf(storage.loadCheckpoint()) }
     var totalSpeakingSec by remember { mutableIntStateOf(storage.getTotalSpeakingSeconds()) }
@@ -203,7 +203,7 @@ fun DeutschLiveVoiceScreen(
     var activePlan by remember {
         mutableStateOf(
             BackgroundCurriculum.pickNextPlan(
-                unitRuns = unitRuns,
+                progressMap = unitProgressMap,
                 allWords = vocabWords,
                 checkpoint = checkpoint
             )
@@ -216,6 +216,7 @@ fun DeutschLiveVoiceScreen(
     var aiLevel by remember { mutableFloatStateOf(0f) }
     var activeModelLabel by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf("Tap to start") }
+    var masteryNotice by remember { mutableStateOf("") }
     var errorBanner by remember { mutableStateOf("") }
 
     var liveCaption by remember { mutableStateOf("") }
@@ -233,10 +234,10 @@ fun DeutschLiveVoiceScreen(
     val lastUserActivityMs = remember { AtomicLong(0L) }
     val lastRealMicSpeechMs = remember { AtomicLong(0L) }
 
-    LaunchedEffect(unitRuns, vocabWords, checkpoint, orbState) {
+    LaunchedEffect(unitProgressMap, vocabWords, checkpoint, orbState) {
         if (orbState == VoiceOrbState.IDLE) {
             activePlan = BackgroundCurriculum.pickNextPlan(
-                unitRuns = unitRuns,
+                progressMap = unitProgressMap,
                 allWords = vocabWords,
                 checkpoint = checkpoint
             )
@@ -275,10 +276,13 @@ fun DeutschLiveVoiceScreen(
 
     fun saveImmediateRawCheckpoint() {
         if (sessionTranscript.isEmpty()) return
-        val existing = storage.loadCheckpoint()?.takeIf { it.unitId == activePlan.unit.id }
+        val existing = storage.loadCheckpoint()?.takeIf {
+            it.unitId == activePlan.unit.id && it.lessonStep == activePlan.lesson.stepNumber
+        }
         val activePoolWords = vocabWords.filter { it.isLearning }.take(4).map { it.german }
         val cp = SessionCheckpoint(
             unitId = activePlan.unit.id,
+            lessonStep = activePlan.lesson.stepNumber,
             lastSummary = existing?.lastSummary.orEmpty(),
             activeWords = activePoolWords.ifEmpty { existing?.activeWords.orEmpty() },
             recentExchanges = sessionTranscript.takeLast(6),
@@ -293,7 +297,7 @@ fun DeutschLiveVoiceScreen(
         if (u.length < 2 || u.none { it.isLetter() }) return
         sessionTranscript.add(TranscriptLine(isUser = true, text = u))
         spokenTurns++
-        unitRuns = storage.recordUnitTurn(activePlan.unit.id)
+        unitProgressMap = storage.recordSpokenTurn(activePlan.unit.id)
         saveImmediateRawCheckpoint()
     }
 
@@ -312,54 +316,96 @@ fun DeutschLiveVoiceScreen(
     }
 
     fun runBackgroundAnalysis(isFinal: Boolean) {
-        val newSlice = if (sessionTranscript.size > lastAnalyzedIndex) {
-            sessionTranscript.subList(lastAnalyzedIndex, sessionTranscript.size).toList()
-        } else {
-            emptyList()
-        }
-        if (apiKey.isBlank() || newSlice.size < 2) return
-        lastAnalyzedIndex = sessionTranscript.size
+        val sliceStart = lastAnalyzedIndex
+        val sliceEnd = sessionTranscript.size
+        if (apiKey.isBlank() || sliceEnd - sliceStart < 2) return
+        val newSlice = sessionTranscript.subList(sliceStart, sliceEnd).toList()
 
         val snapshotUnit = activePlan.unit
+        val snapshotLesson = activePlan.lesson
         val snapshotRecent = sessionTranscript.takeLast(6)
         val liveWords = vocabWords
-        val currentLearning = liveWords.filter { it.isLearning }.take(8)
-        val currentDue = liveWords.filter { it.isDue() }.take(8)
+        val currentUnitWords = liveWords.filter { it.unitId == snapshotUnit.id }.take(20)
+        val currentWeak = liveWords.filter { it.isWeak || it.isDue() }.take(10)
         val currentKnown = liveWords.filter { it.isKnown }.take(40)
-        val prevSummary = checkpoint?.takeIf { it.unitId == snapshotUnit.id }?.lastSummary.orEmpty()
+        val prevSummary = checkpoint?.takeIf {
+            it.unitId == snapshotUnit.id && it.lessonStep == snapshotLesson.stepNumber
+        }?.lastSummary.orEmpty()
+
+        // Reserve this slice optimistically; restore on failure so nothing is dropped
+        lastAnalyzedIndex = sliceEnd
 
         persistScope.launch {
-            try {
-                val analysis = analyzer.analyzeSession(
-                    apiKey = apiKey,
-                    unit = snapshotUnit,
-                    transcript = newSlice,
-                    learningWords = currentLearning,
-                    dueWords = currentDue,
-                    knownWords = currentKnown,
-                    previousSummary = prevSummary
-                )
-                val updatedWords = storage.applyHlrUpdate(analysis.wordUpdates)
-                val updatedCp = SessionCheckpoint(
+            val analysis = analyzer.analyzeSession(
+                apiKey = apiKey,
+                unit = snapshotUnit,
+                lesson = snapshotLesson,
+                transcript = newSlice,
+                unitWords = currentUnitWords,
+                weakWords = currentWeak,
+                knownWords = currentKnown,
+                previousSummary = prevSummary
+            )
+            if (analysis == null) {
+                withContext(Dispatchers.Main) {
+                    if (lastAnalyzedIndex == sliceEnd) {
+                        lastAnalyzedIndex = sliceStart
+                    }
+                }
+                return@launch
+            }
+
+            val outcome = storage.applyMasteryAnalysis(
+                unit = snapshotUnit,
+                lesson = snapshotLesson,
+                wordUpdates = analysis.wordUpdates,
+                turnResults = analysis.turnResults,
+                weakPoints = analysis.weakPoints,
+                readyToPassMastery = analysis.readyToPassMastery
+            )
+
+            val updatedCp = if (outcome.lessonJustUnlocked) {
+                null
+            } else {
+                SessionCheckpoint(
                     unitId = snapshotUnit.id,
+                    lessonStep = snapshotLesson.stepNumber,
                     lastSummary = analysis.resumeSummary.ifBlank { prevSummary },
                     activeWords = analysis.activeWords,
                     recentExchanges = snapshotRecent,
                     updatedAtMs = System.currentTimeMillis()
-                )
-                storage.saveCheckpoint(updatedCp)
-                withContext(Dispatchers.Main) {
-                    vocabWords = updatedWords
-                    checkpoint = updatedCp
-                    if (isFinal && orbState == VoiceOrbState.IDLE) {
-                        activePlan = BackgroundCurriculum.pickNextPlan(
-                            unitRuns = unitRuns,
-                            allWords = updatedWords,
-                            checkpoint = updatedCp
-                        )
-                    }
+                ).also { storage.saveCheckpoint(it) }
+            }
+
+            withContext(Dispatchers.Main) {
+                vocabWords = outcome.updatedWords
+                unitProgressMap = outcome.updatedProgressMap
+                checkpoint = updatedCp
+
+                if (outcome.statusBanner.isNotBlank()) {
+                    masteryNotice = outcome.statusBanner
                 }
-            } catch (_: Exception) {
+
+                val refreshedPlan = BackgroundCurriculum.pickNextPlan(
+                    progressMap = outcome.updatedProgressMap,
+                    allWords = outcome.updatedWords,
+                    checkpoint = updatedCp
+                )
+
+                if (outcome.lessonJustUnlocked) {
+                    activePlan = refreshedPlan
+                    if (!isFinal && orbState != VoiceOrbState.IDLE && orbState != VoiceOrbState.CONNECTING) {
+                        sessionTranscript.clear()
+                        lastAnalyzedIndex = 0
+                        liveAgent.notifyLessonTransition(refreshedPlan, outcome.unitJustMastered)
+                    }
+                } else if (isFinal && orbState == VoiceOrbState.IDLE) {
+                    activePlan = refreshedPlan
+                } else {
+                    activePlan = activePlan.copy(
+                        progress = outcome.updatedProgressMap[snapshotUnit.id] ?: activePlan.progress
+                    )
+                }
             }
         }
     }
@@ -371,13 +417,14 @@ fun DeutschLiveVoiceScreen(
         }
     }
 
-    fun skipToNextLesson() {
+    fun skipUnitManually() {
         closeManualCaptureIfActive()
-        val updatedRuns = storage.completeUnitNow(activePlan.unit.id)
-        unitRuns = updatedRuns
+        val updatedMap = storage.skipUnitNow(activePlan.unit.id)
+        unitProgressMap = updatedMap
         checkpoint = null
+        masteryNotice = ""
         val nextPlan = BackgroundCurriculum.pickNextPlan(
-            unitRuns = updatedRuns,
+            progressMap = updatedMap,
             allWords = vocabWords,
             checkpoint = null
         )
@@ -401,23 +448,18 @@ fun DeutschLiveVoiceScreen(
             }
             orbState = if (micMode == MicMode.TAP_TO_TALK) VoiceOrbState.THINKING else VoiceOrbState.LISTENING
             statusText = "Starting Unit ${nextPlan.unit.number}..."
-            liveAgent.switchLessonInCall(nextPlan)
+            liveAgent.notifyLessonTransition(nextPlan, unitMastered = true)
         }
     }
 
     fun endLiveSession(saveInBackground: Boolean = true) {
         val elapsed = sessionSeconds
         flushBuffers()
-        val snapshotTurns = spokenTurns
-        val snapshotPlan = activePlan
 
         if (saveInBackground) {
             saveImmediateRawCheckpoint()
             if (elapsed >= 8) {
                 totalSpeakingSec = storage.addSpeakingSeconds(elapsed)
-            }
-            if (snapshotTurns >= 4 && !snapshotPlan.isReviewSession) {
-                unitRuns = storage.incrementUnitRun(snapshotPlan.unit.id)
             }
             runBackgroundAnalysis(isFinal = true)
         }
@@ -466,6 +508,7 @@ fun DeutschLiveVoiceScreen(
             return
         }
         errorBanner = ""
+        masteryNotice = ""
         liveCaption = ""
         liveUserCaption = ""
         aiBuffer.clear()
@@ -480,7 +523,11 @@ fun DeutschLiveVoiceScreen(
         lastUserActivityMs.set(0L)
         lastRealMicSpeechMs.set(0L)
         orbState = VoiceOrbState.CONNECTING
-        statusText = if (activePlan.checkpoint != null) "Resuming (${modeToUse.pillLabel})..." else "Connecting (${modeToUse.pillLabel})..."
+        statusText = if (activePlan.checkpoint != null) {
+            "Resuming L${activePlan.lesson.stepNumber}/7 (${modeToUse.pillLabel})..."
+        } else {
+            "Connecting (${modeToUse.pillLabel})..."
+        }
 
         val plan = activePlan
         val isTapMode = (modeToUse == MicMode.TAP_TO_TALK)
@@ -603,6 +650,7 @@ fun DeutschLiveVoiceScreen(
                             statusText = "Tap orb to speak"
                         }
 
+                        // Grade every 2 spoken turns so HLR & mastery gates update continuously
                         if (spokenTurns > 0 && spokenTurns % 2 == 0) {
                             runBackgroundAnalysis(isFinal = false)
                         }
@@ -628,7 +676,7 @@ fun DeutschLiveVoiceScreen(
                             if (waitingCleanly && userBuffer.isEmpty() && !aiRespondingFlag.get()) {
                                 aiRespondingFlag.set(true)
                                 liveAgent.sendQuickNudge(
-                                    "Continue immediately with the next short teaching step or speaking prompt in clear English."
+                                    "Continue immediately with the next short exercise for this lesson in clear English."
                                 )
                             }
                         }
@@ -668,7 +716,7 @@ fun DeutschLiveVoiceScreen(
             scope.launch {
                 delay(300)
                 activePlan = BackgroundCurriculum.pickNextPlan(
-                    unitRuns = unitRuns,
+                    progressMap = unitProgressMap,
                     allWords = vocabWords,
                     checkpoint = checkpoint
                 )
@@ -782,6 +830,8 @@ fun DeutschLiveVoiceScreen(
         }
     }
 
+    val liveProgress = unitProgressMap[activePlan.unit.id] ?: activePlan.progress
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -813,21 +863,13 @@ fun DeutschLiveVoiceScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    GlassPill(
-                        label = "${activePlan.unit.stage.code} · ${activePlan.unit.number}/32",
-                        onClick = {
-                            importNotice = ""
-                            showProgressSheet = true
-                        }
-                    )
-                    if (orbState == VoiceOrbState.IDLE) {
-                        GlassPill(
-                            label = "Next ⏭",
-                            onClick = { skipToNextLesson() }
-                        )
+                GlassPill(
+                    label = "S${activePlan.unit.section.number} · U${activePlan.unit.number}/60 · L${activePlan.lesson.stepNumber}/7",
+                    onClick = {
+                        importNotice = ""
+                        showProgressSheet = true
                     }
-                }
+                )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     GlassPill(
@@ -881,17 +923,21 @@ fun DeutschLiveVoiceScreen(
 
                 Spacer(Modifier.height(6.dp))
 
-                val knownCount = vocabWords.count { it.isKnown }
+                val turnsShown = liveProgress.currentLessonTurns.coerceAtMost(activePlan.lesson.targetTurns)
                 val subLabel = if (orbState == VoiceOrbState.IDLE) {
+                    val knownCount = vocabWords.count { it.isKnown }
                     if (activePlan.checkpoint != null) {
-                        "Resume Unit ${activePlan.unit.number}: ${activePlan.unit.title}"
+                        "Resume U${activePlan.unit.number}: ${activePlan.lesson.shortTitle} ($turnsShown/${activePlan.lesson.targetTurns})"
                     } else {
-                        "${activePlan.unit.title} · ${activePlan.phase.label} · $knownCount known"
+                        "${activePlan.unit.title} · ${activePlan.lesson.shortTitle} ($turnsShown/${activePlan.lesson.targetTurns}) · $knownCount known"
                     }
                 } else {
                     val mins = sessionSeconds / 60
                     val secs = sessionSeconds % 60
-                    "${activePlan.unit.stage.code} · ${activePlan.unit.title} · %02d:%02d".format(mins, secs)
+                    val acc = if (liveProgress.recentTurnResults.isNotEmpty()) {
+                        " · ${liveProgress.rollingAccuracyPercent()}%"
+                    } else ""
+                    "${activePlan.unit.title} · L${activePlan.lesson.stepNumber}/7 ($turnsShown/${activePlan.lesson.targetTurns}$acc) · %02d:%02d".format(mins, secs)
                 }
                 Text(
                     subLabel,
@@ -900,8 +946,20 @@ fun DeutschLiveVoiceScreen(
                     textAlign = TextAlign.Center
                 )
 
+                if (masteryNotice.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        masteryNotice,
+                        color = Color(0xFF86EFAC),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                }
+
                 if (errorBanner.isNotBlank()) {
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(8.dp))
                     Text(
                         errorBanner,
                         color = WarmAmber,
@@ -912,7 +970,7 @@ fun DeutschLiveVoiceScreen(
                 }
 
                 if (showCaptions && (liveCaption.isNotBlank() || liveUserCaption.isNotBlank())) {
-                    Spacer(Modifier.height(20.dp))
+                    Spacer(Modifier.height(18.dp))
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -945,7 +1003,7 @@ fun DeutschLiveVoiceScreen(
 
             if (orbState == VoiceOrbState.IDLE) {
                 Text(
-                    "Learn first, practice smart · Tap top-left pill to add known words",
+                    "60 mastery-gated units · 7 lessons each · Tap top-left for course path",
                     color = Color(0x66D4D4DA),
                     fontSize = 11.sp,
                     textAlign = TextAlign.Center,
@@ -998,12 +1056,6 @@ fun DeutschLiveVoiceScreen(
                                 "Explain that word or grammar rule clearly in English with one short example, then let me try again."
                             )
                         }
-                    )
-
-                    OrbControlButton(
-                        icon = "⏭",
-                        label = "Next",
-                        onClick = { skipToNextLesson() }
                     )
 
                     OrbControlButton(
@@ -1074,10 +1126,17 @@ fun DeutschLiveVoiceScreen(
         }
 
         if (showProgressSheet) {
-            val masteredUnits = BackgroundCurriculum.units.count { (unitRuns[it.id] ?: 0) >= 3 }
+            val totalLessonsInCourse = BackgroundCurriculum.units.size * LessonType.entries.size
+            val completedLessonsTotal = BackgroundCurriculum.units.sumOf { u ->
+                unitProgressMap[u.id]?.completedLessons ?: 0
+            }
+            val masteredUnits = BackgroundCurriculum.units.count { u ->
+                unitProgressMap[u.id]?.isUnitMastered == true
+            }
             val knownCount = vocabWords.count { it.isKnown }
             val dueCount = vocabWords.count { it.isDue() }
             val learningCount = vocabWords.count { it.isLearning }
+            val curProg = unitProgressMap[activePlan.unit.id] ?: UnitProgress(activePlan.unit.id)
 
             GlassOverlaySheet(onDismiss = { showProgressSheet = false }) {
                 Column(
@@ -1090,28 +1149,91 @@ fun DeutschLiveVoiceScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Vocabulary & Progress", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text("Course Path & Vocab", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         GlassPill(label = "Close", onClick = { showProgressSheet = false })
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "Stage: ${activePlan.unit.stage.code} · Unit ${activePlan.unit.number}/32 (${activePlan.unit.title})",
+                        "${activePlan.unit.section.title} (${activePlan.unit.section.cefrLabel})",
+                        color = CoolCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        "Unit ${activePlan.unit.number}/60: ${activePlan.unit.title}",
                         color = WarmAmber,
-                        fontSize = 13.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        "Phase: ${activePlan.phase.label}",
-                        color = CoolCyan,
-                        fontSize = 12.sp
+                        activePlan.unit.grammarFocus,
+                        color = TextMuted,
+                        fontSize = 11.sp
                     )
-                    activePlan.checkpoint?.lastSummary?.takeIf { it.isNotBlank() }?.let { sum ->
-                        Spacer(Modifier.height(3.dp))
-                        Text("Resume: $sum", color = Color(0xFF86EFAC), fontSize = 12.sp)
+                    if (curProg.needsRetryReason.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(curProg.needsRetryReason, color = WarmAmber, fontSize = 11.sp)
                     }
-                    Spacer(Modifier.height(8.dp))
+
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "UNIT ${activePlan.unit.number} LESSONS (MASTERY-GATED)",
+                        color = TextMuted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.7.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        LessonType.entries.forEachIndexed { idx, lesson ->
+                            val isDone = idx < curProg.completedLessons
+                            val isCurrent = idx == curProg.completedLessons && !curProg.isUnitMastered
+                            val icon = when {
+                                isDone -> "✓"
+                                isCurrent -> "●"
+                                else -> "🔒"
+                            }
+                            val statusRight = when {
+                                isDone -> "Passed"
+                                isCurrent -> {
+                                    val accStr = if (curProg.recentTurnResults.isNotEmpty()) {
+                                        " · ${curProg.rollingAccuracyPercent()}%"
+                                    } else ""
+                                    "${curProg.currentLessonTurns}/${lesson.targetTurns}$accStr (≥${lesson.passAccuracy}%)"
+                                }
+                                else -> "Locked"
+                            }
+                            val rowColor = when {
+                                isDone -> Color(0xFF86EFAC)
+                                isCurrent -> Color.White
+                                else -> Color(0x66D4D4DA)
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "$icon  ${lesson.stepNumber}. ${lesson.shortTitle}",
+                                    color = rowColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                                Text(
+                                    statusRight,
+                                    color = if (isCurrent) WarmAmber else rowColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
                     LinearProgressIndicator(
-                        progress = { (masteredUnits.toFloat() / BackgroundCurriculum.units.size.toFloat()).coerceIn(0.03f, 1f) },
+                        progress = {
+                            (completedLessonsTotal.toFloat() / totalLessonsInCourse.toFloat()).coerceIn(0.02f, 1f)
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(6.dp)
@@ -1122,12 +1244,17 @@ fun DeutschLiveVoiceScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "${totalSpeakingSec / 60} min · $learningCount learning · $dueCount due · $knownCount known",
+                        "$masteredUnits/60 units · $completedLessonsTotal/$totalLessonsInCourse lessons · ${totalSpeakingSec / 60} min",
                         color = TextMuted,
-                        fontSize = 12.sp
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        "$learningCount learning · $dueCount due · $knownCount known",
+                        color = TextMuted,
+                        fontSize = 11.sp
                     )
                     if (activeModelLabel.isNotBlank()) {
-                        Text("Live engine: $activeModelLabel", color = Color(0x80D4D4DA), fontSize = 11.sp)
+                        Text("Live engine: $activeModelLabel", color = Color(0x80D4D4DA), fontSize = 10.sp)
                     }
 
                     Spacer(Modifier.height(10.dp))
@@ -1173,7 +1300,7 @@ fun DeutschLiveVoiceScreen(
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(105.dp)
+                                .height(100.dp)
                         )
                         Spacer(Modifier.height(6.dp))
                         GlassPill(
@@ -1211,13 +1338,13 @@ fun DeutschLiveVoiceScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(175.dp)
+                            .height(145.dp)
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
                         if (vocabWords.isEmpty()) {
                             Text(
-                                "No words saved yet. Start speaking to learn naturally, or tap '+ Add Known Words' above anytime.",
+                                "No words yet. Start Lesson 1 to learn naturally, or tap '+ Add Known Words' above anytime.",
                                 color = TextMuted,
                                 fontSize = 12.sp
                             )
@@ -1274,10 +1401,9 @@ fun DeutschLiveVoiceScreen(
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         GlassPill(
-                            label = "Next Unit ⏭",
-                            active = true,
+                            label = "Skip Unit ⏭",
                             onClick = {
-                                skipToNextLesson()
+                                skipUnitManually()
                                 showProgressSheet = false
                             }
                         )
@@ -1292,10 +1418,11 @@ fun DeutschLiveVoiceScreen(
                             label = "Reset",
                             onClick = {
                                 storage.resetProgress()
-                                unitRuns = emptyMap()
+                                unitProgressMap = emptyMap()
                                 vocabWords = emptyList()
                                 checkpoint = null
                                 totalSpeakingSec = 0
+                                masteryNotice = ""
                                 importNotice = ""
                             }
                         )
