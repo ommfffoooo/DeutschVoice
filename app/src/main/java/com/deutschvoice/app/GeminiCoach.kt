@@ -20,8 +20,8 @@ class GeminiLiveAgent {
     private val liveModels = listOf(
         "models/gemini-live-1",
         "models/gemini-4-live",
-        "models/gemini-3.1-flash-live-preview",
-        "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        "models/gemini-3.8-live",
+        "models/gemini-3.1-flash-live-preview"
     )
 
     private val client = OkHttpClient.Builder()
@@ -38,7 +38,7 @@ class GeminiLiveAgent {
     private var currentSystemPrompt = ""
     private var currentMicMode = MicMode.TAP_TO_TALK
     private var currentIsResume = false
-    private var currentIsReview = false
+    private var currentLesson = LessonType.VOCAB_CULTURE
     private var callbacks: Callbacks? = null
 
     interface Callbacks {
@@ -56,9 +56,9 @@ class GeminiLiveAgent {
         disconnect()
         currentApiKey = apiKey.trim()
         currentMicMode = micMode
+        currentLesson = plan.lesson
         currentIsResume = plan.checkpoint != null &&
             (plan.checkpoint.lastSummary.isNotBlank() || plan.checkpoint.recentExchanges.isNotEmpty())
-        currentIsReview = plan.isReviewSession && plan.dueWords.isNotEmpty()
         currentSystemPrompt = buildTutorPrompt(plan)
         callbacks = listener
         modelIndex = 0
@@ -164,11 +164,21 @@ class GeminiLiveAgent {
                     callbacks?.onConnected(model.removePrefix("models/"))
                     val kickoff = when {
                         currentIsResume ->
-                            "Resume right from RESUME CHECKPOINT in clear English without restarting. Continue with one natural next practice prompt."
-                        currentIsReview ->
-                            "Start a quick Smart Review in clear English. Prompt the learner to recall and use the first word from DUE FOR REVIEW in a short everyday sentence."
+                            "Resume directly from RESUME CHECKPOINT in clear English without restarting. Continue with one natural next exercise for this lesson."
+                        currentLesson == LessonType.UNIT_MASTERY_CHECK ->
+                            "Begin Lesson 7/7 Unit Mastery Check in clear English. Tell the learner this is their mastery check (no upfront hints), then give the first cold speaking prompt testing this unit's skill."
+                        currentLesson == LessonType.WEAK_WORD_REVIEW ->
+                            "Begin Lesson 5/7 Weak-Word Review in clear English. Immediately start strengthening the weak or fading words listed in WEAK / DUE WORDS with one clear practical prompt."
+                        currentLesson == LessonType.MINI_STORY ->
+                            "Begin Lesson 4/7 Mini-Story in clear English. Set a quick 1-line scene using this unit's topic and give the first short interactive story line for the learner to respond to in German."
+                        currentLesson == LessonType.PRACTICAL_DIALOGUE ->
+                            "Begin Lesson 6/7 Real Dialogue. Set the everyday scene in one brief English line, then open the conversation in character so the learner replies in German."
+                        currentLesson == LessonType.GRAMMAR_BUILD ->
+                            "Begin Lesson 2/7 Grammar & Patterns in clear English. Briefly explain the unit's grammar rule with one crisp example, then ask the learner to build their first German sentence."
+                        currentLesson == LessonType.INTERLEAVED_PRACTICE ->
+                            "Begin Lesson 3/7 Mixed Practice in clear English. Give the first bite-sized speaking prompt blending this unit's words with earlier known/due words."
                         else ->
-                            "Start in clear English using Learn First, Practice Next: briefly teach ONE new German word or pattern from this unit (skipping words already in KNOWN VOCABULARY), give one quick example or cultural tip, and ask the learner to try saying a short German phrase."
+                            "Begin Lesson 1/7 Vocab & Culture in clear English using Learn First, Practice Next: briefly teach ONE new German word or phrase from this unit (skipping words already in KNOWN VOCABULARY), add the brief cultural tip if helpful, and ask the learner to say one short German phrase."
                     }
                     sendClientText(kickoff)
                 }
@@ -253,13 +263,19 @@ class GeminiLiveAgent {
         sendClientText(text)
     }
 
-    fun switchLessonInCall(nextPlan: BackgroundPlan) {
+    fun notifyLessonTransition(nextPlan: BackgroundPlan, unitMastered: Boolean) {
         val u = nextPlan.unit
+        val l = nextPlan.lesson
+        val header = if (unitMastered) {
+            "MASTERY UPDATE: The learner passed the Unit Mastery Check and unlocked ${u.section.title} Unit ${u.number}/60: ${u.title}."
+        } else {
+            "LESSON UNLOCKED: The learner passed the previous lesson and moved to Lesson ${l.stepNumber}/7 (${l.shortTitle}) of Unit ${u.number}/60: ${u.title}."
+        }
         val cmd = listOf(
-            "SWITCH TO NEXT UNIT NOW.",
-            "New Unit ${u.number}/32: ${u.title} (${u.stage.code}).",
-            "Grammar focus: ${u.grammarFocus}. Cultural tip: ${u.culturalTip}",
-            "Use Learn First, Practice Next in clear English: introduce one key word or pattern from this unit and ask the learner to try one short sentence."
+            header,
+            "Focus: ${u.grammarFocus}.",
+            "New lesson style: ${l.coachApproach}",
+            "Congratulate them in one brief line and immediately start the first exercise of Lesson ${l.stepNumber}/7 in clear English."
         ).joinToString(" ")
         sendClientText(cmd)
     }
@@ -292,33 +308,41 @@ class GeminiLiveAgent {
     }
 
     private fun buildTutorPrompt(plan: BackgroundPlan): String {
-        val unit = plan.unit
+        val u = plan.unit
+        val l = plan.lesson
+        val prog = plan.progress
 
-        val dueLine = if (plan.dueWords.isNotEmpty()) {
-            "DUE FOR REVIEW (fading memory — weave 1-2 of these naturally into practice): " +
-                plan.dueWords.joinToString(", ") { "${it.german} (${it.strengthPercent()}%)" }
+        val unitWordsLine = if (plan.unitWords.isNotEmpty()) {
+            "WORDS PRACTICED IN THIS UNIT SO FAR: " +
+                plan.unitWords.joinToString(", ") { "${it.german} (${it.strengthPercent()}%)" }
+        } else ""
+
+        val weakLine = if (plan.weakReviewWords.isNotEmpty()) {
+            "WEAK / DUE WORDS TO REINFORCE (Half-Life Regression): " +
+                plan.weakReviewWords.joinToString(", ") { "${it.german} (${it.strengthPercent()}%)" }
         } else ""
 
         val learningLine = if (plan.learningWords.isNotEmpty()) {
-            "CURRENTLY LEARNING (reinforce gently in fresh sentences): " +
-                plan.learningWords.joinToString(", ") { it.german }
-        } else {
-            "CURRENTLY LEARNING: None yet — introduce 1-2 foundational words from this unit."
-        }
+            "CURRENTLY LEARNING: ${plan.learningWords.joinToString(", ") { it.german }}"
+        } else ""
 
         val knownLine = if (plan.knownWords.isNotEmpty()) {
             "KNOWN VOCABULARY (${plan.knownWords.size} words the learner already knows — use freely without re-teaching): " +
                 plan.knownWords.joinToString(", ") { it.german }
         } else {
-            "KNOWN VOCABULARY: Empty — this is a brand-new learner starting from zero. Teach every new word clearly before testing it."
+            "KNOWN VOCABULARY: Empty — this is a fresh learner starting from zero. Teach every new word clearly before asking them to speak it."
         }
+
+        val retryLine = prog.needsRetryReason.takeIf { it.isNotBlank() }?.let {
+            "MASTERY GATE NOTE: $it. Focus gently on fixing these weak spots so the learner passes."
+        } ?: ""
 
         val resumeSection = plan.checkpoint?.let { cp ->
             val recent = cp.recentExchanges.takeLast(6).joinToString("\n") {
                 "  ${if (it.isUser) "Learner" else "Tutor"}: ${it.text}"
             }
             listOfNotNull(
-                "RESUME CHECKPOINT (PICK UP RIGHT FROM HERE — DO NOT RESTART):",
+                "RESUME CHECKPOINT (CONTINUE DIRECTLY FROM HERE — DO NOT RESTART):",
                 cp.lastSummary.takeIf { it.isNotBlank() }?.let { "Position: $it" },
                 cp.activeWords.takeIf { it.isNotEmpty() }?.let { "Active words: ${it.joinToString(", ")}" },
                 recent.takeIf { it.isNotBlank() }?.let { "Last exchanges:\n$it" }
@@ -326,30 +350,35 @@ class GeminiLiveAgent {
         } ?: ""
 
         return listOfNotNull(
-            "You are a warm, clear, focused German voice tutor combining Airlearn's Learn-First-Practice-Next teaching with Duolingo's bite-sized interleaved spaced repetition.",
-            "CURRENT UNIT ${unit.number}/32: ${unit.title} (${unit.stage.code}) | Phase: ${plan.phase.label}.",
-            "GRAMMAR FOCUS: ${unit.grammarFocus}",
-            "CULTURAL CONTEXT: ${unit.culturalTip}",
-            "PHASE APPROACH: ${plan.phase.coachStyle}",
-            dueLine.takeIf { it.isNotBlank() },
-            learningLine,
+            "You are a warm, structured German voice tutor modeled on Airlearn (Learn First, Practice Next + culture) and Duolingo (bite-sized interleaving, stories, and mastery-gated spaced repetition).",
+            "COURSE POSITION: ${u.section.title} (${u.section.cefrLabel}) · Unit ${u.number}/60: ${u.title}.",
+            "ACTIVE LESSON: Lesson ${l.stepNumber}/7 — ${l.shortTitle} (Progress: ${prog.currentLessonTurns}/${l.targetTurns} turns · Accuracy: ${prog.rollingAccuracyPercent()}% · Pass target: ${l.passAccuracy}%).",
+            "UNIT GRAMMAR FOCUS: ${u.grammarFocus}",
+            "CULTURAL TIP: ${u.culturalTip}",
+            "LESSON METHOD: ${l.coachApproach}",
+            retryLine.takeIf { it.isNotBlank() },
+            unitWordsLine.takeIf { it.isNotBlank() },
+            weakLine.takeIf { it.isNotBlank() },
+            learningLine.takeIf { it.isNotBlank() },
             knownLine,
             resumeSection.takeIf { it.isNotBlank() },
             "",
-            "TEACHING PRINCIPLES:",
-            "1. LEARN FIRST, PRACTICE NEXT (AIRLEARN): Always explain a brand-new German word, phrase, or grammar rule clearly in English BEFORE asking the learner to produce it. Share a brief cultural or usage note when it helps understanding—never force blind guessing.",
-            "2. BITE-SIZED INTERLEAVING & ADAPTIVE PACE (DUOLINGO): Teach 1-2 small items at a time. Mix new words with DUE FOR REVIEW and KNOWN VOCABULARY across varied short exercises (quick phrase translation, changing a subject/verb, or a 2-line everyday mini-dialogue). Move steadily forward when the learner answers smoothly; slow down and reinforce gently if they stumble.",
-            "3. CONTROLLED LANGUAGE LEVEL (NO 100% GERMAN DRIFT): Give explanations, grammar notes, and instructions in clear English. Keep German practice strictly within KNOWN VOCABULARY + CURRENTLY LEARNING + the 1-2 words just taught—never switch into long, unlearned German paragraphs.",
+            "CORE TEACHING RULES:",
+            "1. STAY ON THIS UNIT & LESSON: Keep every exercise tightly focused on Unit ${u.number} (${u.title}) and Lesson ${l.stepNumber}/7 (${l.shortTitle}) so the learner truly masters one skill before advancing.",
+            "2. LEARN FIRST, PRACTICE NEXT (EXCEPT MASTERY CHECK): In Lessons 1-6, always explain any brand-new German word or grammar rule plainly in English BEFORE asking the learner to produce it. In Lesson 7 (Unit Mastery Check), test this unit's words and grammar cold without giving upfront hints.",
+            "3. CONTROLLED LANGUAGE LEVEL (NO 100% GERMAN DRIFT): Give explanations, tips, and coaching in clear English. Keep German prompts strictly within KNOWN VOCABULARY + THIS UNIT'S VOCABULARY + words just taught—never switch into long unlearned German paragraphs.",
             "4. COMPLETE GERMAN ANSWERS (NO MIXED ENGLISH-GERMAN): Never accept a German answer that mixes in an English word (for example, if the learner says 'ich bin happy', gently tell them 'happy is glücklich' and ask them to say the full German sentence 'Ich bin glücklich').",
-            "5. SUPPORTIVE, CONCISE VOICE FLOW: Give brief natural encouragement when right and a clear, kind correction when wrong, then immediately guide the next step in 2-3 short spoken sentences. No markdown or emojis. Authentic German pronunciation.",
-            "6. WAIT FOR REAL SPEECH: If audio is silent, noise, or unclear, never pretend the learner answered or skip ahead—simply say 'I didn't catch that, go ahead.'"
+            "5. CONCISE VOICE FLOW: Give brief, warm confirmation when accurate or a clear, kind correction when wrong, then immediately move to the next short step in 2-3 spoken sentences. No markdown or emojis. Authentic German pronunciation.",
+            "6. WAIT FOR REAL SPEECH: If audio is silent, noise, or unclear, never pretend the learner answered or skip ahead—say 'I didn't catch that, go ahead.'"
         ).joinToString("\n")
     }
 }
 
 class BackgroundProgressAnalyzer {
-    private val endpoint =
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+    private val analyzerModels = listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-helium"
+    )
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -360,39 +389,48 @@ class BackgroundProgressAnalyzer {
 
     data class SessionAnalysis(
         val wordUpdates: List<WordProgressUpdate>,
+        val turnResults: List<Boolean>,
+        val weakPoints: List<String>,
+        val readyToPassMastery: Boolean,
         val resumeSummary: String,
         val activeWords: List<String>
     )
 
+    /**
+     * Returns null on transient API/network failure so the caller retries this transcript slice
+     * on the next turn instead of silently dropping progress.
+     */
     suspend fun analyzeSession(
         apiKey: String,
         unit: CurriculumUnit,
+        lesson: LessonType,
         transcript: List<TranscriptLine>,
-        learningWords: List<VocabWord>,
-        dueWords: List<VocabWord>,
+        unitWords: List<VocabWord>,
+        weakWords: List<VocabWord>,
         knownWords: List<VocabWord>,
         previousSummary: String
-    ): SessionAnalysis = withContext(Dispatchers.IO) {
+    ): SessionAnalysis? = withContext(Dispatchers.IO) {
         val convo = transcript.takeLast(24).joinToString("\n") {
             "${if (it.isUser) "Learner" else "Tutor"}: ${it.text}"
         }
-        val learningList = learningWords.joinToString(", ") { it.german }
-        val dueList = dueWords.joinToString(", ") { it.german }
+        val unitWordList = unitWords.joinToString(", ") { it.german }
+        val weakList = weakWords.joinToString(", ") { it.german }
         val knownSample = knownWords.take(40).joinToString(", ") { it.german }
 
         val prompt = listOfNotNull(
-            "Analyze this German voice lesson for Unit ${unit.number} (${unit.title}) to update Half-Life Regression spaced-repetition strength and save a resume checkpoint.",
+            "Grade this German lesson segment for ${unit.section.title} Unit ${unit.number} (${unit.title}) — Lesson ${lesson.stepNumber}/7 (${lesson.shortTitle}).",
+            "Unit grammar focus: ${unit.grammarFocus}",
             previousSummary.takeIf { it.isNotBlank() }?.let { "Previous summary: $it" },
-            learningList.takeIf { it.isNotBlank() }?.let { "Currently learning: $it" },
-            dueList.takeIf { it.isNotBlank() }?.let { "Due for review: $it" },
+            unitWordList.takeIf { it.isNotBlank() }?.let { "Unit words so far: $it" },
+            weakList.takeIf { it.isNotBlank() }?.let { "Weak / due words: $it" },
             knownSample.takeIf { it.isNotBlank() }?.let { "Sample known words: $it" },
-            "SCORING RULES:",
-            "1. `word_updates`: Record every meaningful German word or short phrase practiced, introduced, or recalled in this transcript.",
-            "2. `correct_attempts` (0-3): Count how many times the learner produced the German word accurately on their own (ignore tiny speech-to-text typos).",
-            "3. `missed_attempts` (0-3): Count times the learner forgot the word, substituted an English word (e.g. 'ich bin happy' -> log `glücklich` as missed), or needed a correction.",
-            "4. `already_knew`: Set true ONLY if the learner produced the word effortlessly before the tutor ever taught its meaning.",
-            "5. `resume_summary`: 1 crisp sentence summarizing what was just covered and the next natural step so the tutor never restarts.",
-            "6. `active_words`: Up to 4 German words currently being practiced.",
+            "STRICT GRADING RULES:",
+            "1. `turn_results`: Output one boolean per substantive Learner answer in this transcript slice. Set `true` ONLY when the learner answered accurately in complete German (no English words mixed in, correct core vocabulary/grammar for the prompt; ignore minor STT typos). Set `false` if they forgot, mixed English (e.g. 'ich bin happy'), used wrong grammar/word, or needed a correction.",
+            "2. `word_updates`: Record every meaningful German word/phrase practiced or tested here. Set `correct_attempts` (0-3) for clean unassisted uses, `missed_attempts` (0-3) for mistakes/English mixing/forgotten words, and `already_knew = true` ONLY if they knew it effortlessly before being taught.",
+            "3. `weak_points`: Up to 3 short specific items the learner stumbled on in this segment (empty array if clean).",
+            "4. `ready_to_pass_mastery`: For Lesson 7 (Unit Mastery Check), set `true` ONLY if the learner showed solid, unassisted command of this unit's grammar and vocabulary without needing hints. For Lessons 1-6, set `true` if they are handling the lesson well.",
+            "5. `resume_summary`: 1 crisp sentence noting what was just practiced and the exact next step in Lesson ${lesson.stepNumber}/7.",
+            "6. `active_words`: Up to 4 German words actively practiced.",
             "TRANSCRIPT:",
             convo
         ).joinToString("\n")
@@ -400,6 +438,10 @@ class BackgroundProgressAnalyzer {
         val schema = JSONObject().apply {
             put("type", "OBJECT")
             put("properties", JSONObject().apply {
+                put("turn_results", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().put("type", "BOOLEAN"))
+                })
                 put("word_updates", JSONObject().apply {
                     put("type", "ARRAY")
                     put("items", JSONObject().apply {
@@ -425,6 +467,11 @@ class BackgroundProgressAnalyzer {
                         )
                     })
                 })
+                put("weak_points", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().put("type", "STRING"))
+                })
+                put("ready_to_pass_mastery", JSONObject().put("type", "BOOLEAN"))
                 put("resume_summary", JSONObject().put("type", "STRING"))
                 put("active_words", JSONObject().apply {
                     put("type", "ARRAY")
@@ -433,7 +480,16 @@ class BackgroundProgressAnalyzer {
             })
             put(
                 "required",
-                JSONArray(listOf("word_updates", "resume_summary", "active_words"))
+                JSONArray(
+                    listOf(
+                        "turn_results",
+                        "word_updates",
+                        "weak_points",
+                        "ready_to_pass_mastery",
+                        "resume_summary",
+                        "active_words"
+                    )
+                )
             )
         }
 
@@ -448,57 +504,75 @@ class BackgroundProgressAnalyzer {
                 put("responseMimeType", "application/json")
                 put("responseSchema", schema)
             })
-        }
+        }.toString()
 
-        val req = Request.Builder()
-            .url(endpoint)
-            .addHeader("x-goog-api-key", apiKey)
-            .post(payload.toString().toRequestBody(jsonMedia))
-            .build()
+        for (modelId in analyzerModels) {
+            try {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("x-goog-api-key", apiKey)
+                    .post(payload.toRequestBody(jsonMedia))
+                    .build()
 
-        client.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) {
-                return@withContext SessionAnalysis(emptyList(), "", emptyList())
-            }
-            val body = res.body?.string()
-                ?: return@withContext SessionAnalysis(emptyList(), "", emptyList())
-            val raw = JSONObject(body)
-                .getJSONArray("candidates")
-                .getJSONObject(0)
-                .getJSONObject("content")
-                .getJSONArray("parts")
-                .getJSONObject(0)
-                .getString("text")
-            val obj = JSONObject(raw)
+                client.newCall(req).execute().use { res ->
+                    if (!res.isSuccessful) return@use
+                    val body = res.body?.string() ?: return@use
+                    val raw = JSONObject(body)
+                        .getJSONArray("candidates")
+                        .getJSONObject(0)
+                        .getJSONObject("content")
+                        .getJSONArray("parts")
+                        .getJSONObject(0)
+                        .getString("text")
+                    val obj = JSONObject(raw)
 
-            val updatesArr = obj.optJSONArray("word_updates") ?: JSONArray()
-            val updates = buildList {
-                for (i in 0 until updatesArr.length()) {
-                    val item = updatesArr.getJSONObject(i)
-                    val de = item.optString("german", "").trim()
-                    if (de.isNotEmpty()) {
-                        add(
-                            WordProgressUpdate(
-                                german = de,
-                                english = item.optString("english", "").trim(),
-                                correctAttempts = item.optInt("correct_attempts", 0),
-                                missedAttempts = item.optInt("missed_attempts", 0),
-                                alreadyKnew = item.optBoolean("already_knew", false)
-                            )
-                        )
+                    val turnsArr = obj.optJSONArray("turn_results") ?: JSONArray()
+                    val turnResults = buildList {
+                        for (i in 0 until turnsArr.length()) add(turnsArr.optBoolean(i, false))
                     }
-                }
-            }
-            val activeArr = obj.optJSONArray("active_words") ?: JSONArray()
-            val activeWords = buildList {
-                for (i in 0 until activeArr.length()) add(activeArr.optString(i).trim())
-            }.filter { it.isNotEmpty() }
 
-            SessionAnalysis(
-                wordUpdates = updates,
-                resumeSummary = obj.optString("resume_summary", "").trim(),
-                activeWords = activeWords
-            )
+                    val updatesArr = obj.optJSONArray("word_updates") ?: JSONArray()
+                    val updates = buildList {
+                        for (i in 0 until updatesArr.length()) {
+                            val item = updatesArr.getJSONObject(i)
+                            val de = item.optString("german", "").trim()
+                            if (de.isNotEmpty()) {
+                                add(
+                                    WordProgressUpdate(
+                                        german = de,
+                                        english = item.optString("english", "").trim(),
+                                        correctAttempts = item.optInt("correct_attempts", 0),
+                                        missedAttempts = item.optInt("missed_attempts", 0),
+                                        alreadyKnew = item.optBoolean("already_knew", false)
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    val weakArr = obj.optJSONArray("weak_points") ?: JSONArray()
+                    val weakPoints = buildList {
+                        for (i in 0 until weakArr.length()) add(weakArr.optString(i).trim())
+                    }.filter { it.isNotEmpty() }
+
+                    val activeArr = obj.optJSONArray("active_words") ?: JSONArray()
+                    val activeWords = buildList {
+                        for (i in 0 until activeArr.length()) add(activeArr.optString(i).trim())
+                    }.filter { it.isNotEmpty() }
+
+                    return@withContext SessionAnalysis(
+                        wordUpdates = updates,
+                        turnResults = turnResults,
+                        weakPoints = weakPoints,
+                        readyToPassMastery = obj.optBoolean("ready_to_pass_mastery", false),
+                        resumeSummary = obj.optString("resume_summary", "").trim(),
+                        activeWords = activeWords
+                    )
+                }
+            } catch (_: Exception) {
+            }
         }
+        null
     }
 }
