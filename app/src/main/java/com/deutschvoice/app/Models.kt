@@ -7,33 +7,74 @@ enum class MicMode(val label: String, val pillLabel: String) {
     OPEN_MIC("Open Mic", "Open Mic")
 }
 
-enum class CefrStage(
-    val code: String,
+enum class CourseSection(
+    val number: Int,
     val title: String,
-    val balanceNote: String
+    val cefrLabel: String,
+    val summary: String
 ) {
-    A0("A0", "Absolute Beginner", "Clear English teaching · bite-sized German"),
-    A1("A1", "Survival Basics", "English explanations · practical everyday German"),
-    A2("A2", "Everyday Calls", "Brief English tips · growing German dialogue"),
-    B1("B1", "B1 Fluency", "Natural German dialogue · English only when needed")
+    SECTION_1(1, "Section 1", "A0 · Rookie", "Café basics, greetings, family, food, directions, jobs & present tense"),
+    SECTION_2(2, "Section 2", "A1 · Explorer", "Shopping, time, daily routines, modal verbs, home & hobbies"),
+    SECTION_3(3, "Section 3", "A1+ · Traveler", "Separable verbs, accusative/dative, health, transport & plans"),
+    SECTION_4(4, "Section 4", "A2 · Conversational", "Past tense Perfekt, weil/dass clauses, housing, travel & work"),
+    SECTION_5(5, "Section 5", "B1 · Fluency", "Konjunktiv II, relative clauses, passive basics, opinions & formal calls")
 }
 
-enum class LessonPhase(val label: String, val coachStyle: String) {
-    LEARN_FIRST(
-        "Learn & Practice",
-        "Airlearn Teach-First: briefly explain 1-2 new words, the grammar point, and a quick cultural tip in clear English before practicing them in short guided sentences."
+enum class LessonType(
+    val stepNumber: Int,
+    val shortTitle: String,
+    val targetTurns: Int,
+    val passAccuracy: Int,
+    val coachApproach: String
+) {
+    VOCAB_CULTURE(
+        stepNumber = 1,
+        shortTitle = "Vocab & Culture",
+        targetTurns = 12,
+        passAccuracy = 70,
+        coachApproach = "Airlearn Learn-First: clearly teach 3-4 core words/phrases from this unit in English with a brief cultural tip BEFORE asking the learner to say them in simple guided phrases."
     ),
-    INTERLEAVED_DRILL(
-        "Mixed Practice",
-        "Duolingo Interleaving: blend newly learned words with older due words across short varied speaking exercises (translate, swap subject/verb, or expand a phrase)."
+    GRAMMAR_BUILD(
+        stepNumber = 2,
+        shortTitle = "Grammar & Patterns",
+        targetTurns = 12,
+        passAccuracy = 70,
+        coachApproach = "Airlearn Grammar Guide: explain the unit's grammar pattern plainly in English with 1 clear example, then guide the learner to build short sentences step by step."
     ),
-    REAL_DIALOGUE(
-        "Practical Dialogue",
-        "Airlearn + Duolingo Roleplay: run a realistic everyday conversation (café, shopping, travel, family, work) built from the unit's grammar and known vocabulary."
+    INTERLEAVED_PRACTICE(
+        stepNumber = 3,
+        shortTitle = "Mixed Practice",
+        targetTurns = 14,
+        passAccuracy = 75,
+        coachApproach = "Duolingo Interleaving: blend this unit's words with earlier due/known words across varied bite-sized speaking prompts (translate, swap subject/verb, negate, or expand)."
     ),
-    HLR_REVIEW(
-        "Smart Review",
-        "Duolingo Half-Life Review: strengthen fading words whose recall probability has dropped near 50% by weaving them into fresh everyday prompts."
+    MINI_STORY(
+        stepNumber = 4,
+        shortTitle = "Mini-Story",
+        targetTurns = 12,
+        passAccuracy = 75,
+        coachApproach = "Duolingo Stories style: walk through a short, lively 2-character everyday story 1-2 lines at a time, pausing to let the learner answer comprehension or in-character German lines."
+    ),
+    WEAK_WORD_REVIEW(
+        stepNumber = 5,
+        shortTitle = "Weak-Word Review",
+        targetTurns = 12,
+        passAccuracy = 75,
+        coachApproach = "Duolingo Personalized HLR Review: focus heavily on this unit's missed/weak words and fading due words, reinforcing each in fresh practical contexts until solid."
+    ),
+    PRACTICAL_DIALOGUE(
+        stepNumber = 6,
+        shortTitle = "Real Dialogue",
+        targetTurns = 14,
+        passAccuracy = 75,
+        coachApproach = "Airlearn + Duolingo Roleplay: run a natural, realistic everyday conversation in character based on the unit's topic using known and unit vocabulary."
+    ),
+    UNIT_MASTERY_CHECK(
+        stepNumber = 7,
+        shortTitle = "Unit Mastery Check",
+        targetTurns = 12,
+        passAccuracy = 85,
+        coachApproach = "Mastery Exam Gate: test the unit's core vocabulary and grammar cold across varied practical prompts WITHOUT giving upfront hints. Only explain if the learner misses or asks."
     )
 }
 
@@ -50,15 +91,34 @@ enum class VoiceOrbState {
 data class CurriculumUnit(
     val id: String,
     val number: Int,
-    val stage: CefrStage,
+    val section: CourseSection,
     val title: String,
     val grammarFocus: String,
     val culturalTip: String
 )
 
+data class UnitProgress(
+    val unitId: String,
+    val completedLessons: Int = 0,
+    val currentLessonTurns: Int = 0,
+    val recentTurnResults: List<Boolean> = emptyList(),
+    val needsRetryReason: String = ""
+) {
+    val isUnitMastered: Boolean get() = completedLessons >= LessonType.entries.size
+    val currentLessonIndex: Int get() = completedLessons.coerceIn(0, LessonType.entries.lastIndex)
+    val currentLesson: LessonType get() = LessonType.entries[currentLessonIndex]
+
+    fun rollingAccuracyPercent(): Int {
+        if (recentTurnResults.isEmpty()) return 0
+        val clean = recentTurnResults.count { it }
+        return ((clean * 100.0) / recentTurnResults.size.toDouble()).toInt().coerceIn(0, 100)
+    }
+}
+
 data class VocabWord(
     val german: String,
     val english: String,
+    val unitId: String = "",
     val halfLifeHours: Double = 6.0,
     val correctCount: Int = 0,
     val incorrectCount: Int = 0,
@@ -77,6 +137,9 @@ data class VocabWord(
 
     fun isDue(nowMs: Long = System.currentTimeMillis()): Boolean =
         recallProbability(nowMs) <= 0.55
+
+    val isWeak: Boolean
+        get() = incorrectCount > correctCount || halfLifeHours <= 12.0
 
     val isKnown: Boolean
         get() = isUserAdded || (halfLifeHours >= 48.0 && correctCount >= 2)
@@ -103,6 +166,7 @@ data class TranscriptLine(
 
 data class SessionCheckpoint(
     val unitId: String,
+    val lessonStep: Int,
     val lastSummary: String,
     val activeWords: List<String>,
     val recentExchanges: List<TranscriptLine>,
@@ -111,70 +175,112 @@ data class SessionCheckpoint(
 
 data class BackgroundPlan(
     val unit: CurriculumUnit,
-    val phase: LessonPhase,
-    val masteryStep: Int,
+    val lesson: LessonType,
+    val progress: UnitProgress,
+    val unitWords: List<VocabWord>,
+    val weakReviewWords: List<VocabWord>,
     val learningWords: List<VocabWord>,
     val dueWords: List<VocabWord>,
     val knownWords: List<VocabWord>,
-    val checkpoint: SessionCheckpoint?,
-    val isReviewSession: Boolean
+    val checkpoint: SessionCheckpoint?
 )
 
 object BackgroundCurriculum {
     val units = listOf(
-        // A0: Absolute Beginner (6 Units)
-        CurriculumUnit("a0_1", 1, CefrStage.A0, "First Greetings & Sounds", "Hallo, Guten Tag, Tschüss, ich bin + core sounds (ch, sch, ei/ie)", "Germans use 'Hallo' casually and 'Guten Tag' in shops or formal settings."),
-        CurriculumUnit("a0_2", 2, CefrStage.A0, "Name, Origin & Living", "ich heiße, ich komme aus, ich wohne in, Und du?", "Asking 'Und du?' is the natural informal way to return a question."),
-        CurriculumUnit("a0_3", 3, CefrStage.A0, "Café Basics & Polite Requests", "ich möchte, ich habe, bitte, danke, Kaffee, Wasser, Brot", "Always say 'bitte' and 'danke'—in Germany 'bitte' also means 'you're welcome'."),
-        CurriculumUnit("a0_4", 4, CefrStage.A0, "Helpful Phrases & Negation", "Ich verstehe nicht, langsam bitte, nicht vs kein", "Use 'kein' to negate nouns ('kein Kaffee') and 'nicht' for verbs or adjectives."),
-        CurriculumUnit("a0_5", 5, CefrStage.A0, "Questions & Present Tense", "wer, was, wo, wie, warum + present verb endings (-e, -st, -t, -en)", "German present tense covers both 'I drink' and 'I am drinking'."),
-        CurriculumUnit("a0_6", 6, CefrStage.A0, "Numbers, Time & Days", "1-100, um 8 Uhr, am Montag, Wie viel?", "Germany uses the 24-hour clock for schedules and appointments."),
+        // ==================== SECTION 1: A0 ROOKIE (Units 1-12) ====================
+        CurriculumUnit("s1_u01", 1, CourseSection.SECTION_1, "Order at a Café", "Kaffee, Tee, Wasser, Milch, Zucker, bitte, danke, oder, mit", "'Bitte' means both 'please' and 'you're welcome' in German cafés."),
+        CurriculumUnit("s1_u02", 2, CourseSection.SECTION_1, "Greetings & Introductions", "Hallo, Guten Tag, Tschüss, ich bin, ich heiße, Und du?, Freut mich", "Use 'Hallo' casually with peers and 'Guten Tag' in shops or formal places."),
+        CurriculumUnit("s1_u03", 3, CourseSection.SECTION_1, "Countries & Origins", "ich komme aus, Deutschland, Österreich, Schweiz, Berlin, Wien, woher", "City and country names usually take 'aus' without an article (aus Berlin, aus Deutschland)."),
+        CurriculumUnit("s1_u04", 4, CourseSection.SECTION_1, "Introduce Your Family", "Mama, Papa, Bruder, Schwester, Sohn, Tochter, mein/meine, das ist", "Possessives add '-e' before feminine nouns: 'mein Bruder' vs. 'meine Schwester'."),
+        CurriculumUnit("s1_u05", 5, CourseSection.SECTION_1, "Food & Basic Articles", "der/die/das, Brot, Käse, Salat, Pizza, Wurst, Suppe, frisch, lecker", "Every German noun is capitalized and belongs to der, die, or das."),
+        CurriculumUnit("s1_u06", 6, CourseSection.SECTION_1, "Describe People & Places", "groß, klein, alt, neu, schön, nett, lustig, hungrig, satt, gut", "Predicate adjectives after 'ist' stay unchanged: 'Das Brot ist frisch'."),
+        CurriculumUnit("s1_u07", 7, CourseSection.SECTION_1, "Ask for Directions", "Wo ist..., hier, da drüben, links, rechts, Bahnhof, U-Bahn, Park, Hotel", "'Wo ist...?' asks for location; German cities mark subway stations with a blue 'U'."),
+        CurriculumUnit("s1_u08", 8, CourseSection.SECTION_1, "Talk About Jobs", "Lehrer/Lehrerin, Bäcker/Bäckerin, Arzt/Ärztin, Verkäufer, ich arbeite als", "Female job titles usually add '-in' (Lehrer -> Lehrerin) and omit 'ein' after 'bin'."),
+        CurriculumUnit("s1_u09", 9, CourseSection.SECTION_1, "Use the Present Tense", "Regular endings (-e, -st, -t, -en): wohnen, spielen, machen, trinken, kommen", "German has one present tense for both 'I play' and 'I am playing'."),
+        CurriculumUnit("s1_u10", 10, CourseSection.SECTION_1, "Hobbies & Frequency", "Sport, Fußball, Tennis, Yoga, schwimmen, joggen, wandern, oft, nie, gern", "Add 'gern' after a verb to say you like doing it: 'Ich schwimme gern'."),
+        CurriculumUnit("s1_u11", 11, CourseSection.SECTION_1, "Negation Basics", "nicht vs. kein/keine, Ich verstehe nicht, langsam bitte, noch einmal", "Use 'kein' before nouns ('kein Kaffee') and 'nicht' for verbs or adjectives."),
+        CurriculumUnit("s1_u12", 12, CourseSection.SECTION_1, "Section 1 Review & Bridge", "Combining greetings, café orders, family, directions, jobs & present tense", "Mixing polite greetings with clear present-tense sentences handles most first encounters."),
 
-        // A1: Survival Basics (8 Units)
-        CurriculumUnit("a1_7", 7, CefrStage.A1, "Ordering Food & Articles", "der/die/das, ein -> einen Kaffee, Zahlen bitte", "Saying 'Zahlen, bitte' or 'Die Rechnung, bitte' politely asks for the bill."),
-        CurriculumUnit("a1_8", 8, CefrStage.A1, "Shopping & Prices", "Wie viel kostet das?, zu teuer, mit Karte zahlen", "Many small German bakeries and kiosks still prefer cash ('bar') over cards."),
-        CurriculumUnit("a1_9", 9, CefrStage.A1, "Can, Must & Want", "Modal verbs (kann, muss, will, darf) + infinitive verb at the end", "Modal verbs push the main action verb cleanly to the very end of the sentence."),
-        CurriculumUnit("a1_10", 10, CefrStage.A1, "Daily Routine & Word Order", "Verb-2nd rule: Heute arbeite ich, Morgen lerne ich Deutsch", "In German statements, the conjugated verb always holds the 2nd position."),
-        CurriculumUnit("a1_11", 11, CefrStage.A1, "Separable Verbs", "aufstehen, einkaufen, anrufen, anfangen", "Prefixes like 'auf-' or 'ein-' split off and jump to the end in present tense."),
-        CurriculumUnit("a1_12", 12, CefrStage.A1, "Directions & Transport", "Wo ist..., links/rechts/geradeaus, mit dem Zug, U-Bahn", "Public transit uses honor-system tickets—validate before boarding."),
-        CurriculumUnit("a1_13", 13, CefrStage.A1, "Doctor & Health", "Mir tut ... weh, ich habe Fieber/Kopfschmerzen, Apotheke", "Medicine is sold at an 'Apotheke', not regular supermarkets."),
-        CurriculumUnit("a1_14", 14, CefrStage.A1, "Family, Home & Weather", "mein/dein, Wohnung, Zimmer, es regnet / es ist warm", "Nouns in German are always capitalized and carry grammatical gender."),
+        // ==================== SECTION 2: A1 EXPLORER (Units 13-24) ====================
+        CurriculumUnit("s2_u13", 13, CourseSection.SECTION_2, "Numbers & Prices", "0-100, Euro, Cent, Wie viel kostet das?, billig, teuer, zahlen", "Two-digit German numbers read ones before tens: 21 is 'einundzwanzig'."),
+        CurriculumUnit("s2_u14", 14, CourseSection.SECTION_2, "Ordering Meals Politely", "ich möchte, ich nehme, einen Kaffee, eine Suppe, Die Rechnung bitte", "Masculine 'ein' shifts to 'einen' as a direct object: 'Ich möchte einen Tee'."),
+        CurriculumUnit("s2_u15", 15, CourseSection.SECTION_2, "Telling Time", "Wie spät ist es?, um 8 Uhr, halb neun, Viertel nach, morgens, abends", "'Halb neun' means 8:30 (halfway to nine), not 9:30."),
+        CurriculumUnit("s2_u16", 16, CourseSection.SECTION_2, "Days & Weekly Plans", "Montag bis Sonntag, am Montag, am Wochenende, heute, morgen, heute Abend", "Use 'am' before days of the week: 'Am Samstag spiele ich Tennis'."),
+        CurriculumUnit("s2_u17", 17, CourseSection.SECTION_2, "Languages & Speaking", "sprechen (du sprichst, er spricht), Deutsch, Englisch, ein wenig, fließend", "Stem-changing verbs shift their vowel in 'du' and 'er/sie': sprechen -> du sprichst."),
+        CurriculumUnit("s2_u18", 18, CourseSection.SECTION_2, "Eating & Stem-Changers", "essen (du isst), nehmen (du nimmst), Frühstück, Mittagessen, Abendessen", "Traditional German dinner ('Abendbrot') is often cold bread, cheese, and cold cuts."),
+        CurriculumUnit("s2_u19", 19, CourseSection.SECTION_2, "Home & Rooms", "Haus, Wohnung, Zimmer, Küche, Wohnzimmer, Schlafzimmer, Badezimmer, Garten", "Compound nouns take the gender of their final word: das Zimmer -> das Wohnzimmer."),
+        CurriculumUnit("s2_u20", 20, CourseSection.SECTION_2, "Furniture & Objects", "Tisch, Stuhl, Sofa, Bett, Schrank, Lampe, Schlüssel, Tasche, hell, dunkel", "Always learn a noun with its article so accusative and dative come naturally later."),
+        CurriculumUnit("s2_u21", 21, CourseSection.SECTION_2, "Clothes & Shopping", "tragen (du trägst), Jacke, Hemd, Kleid, Schuhe, Hose, Größe, anprobieren", "Many German clothing stores close on Sundays due to national 'Sonntagsruhe' laws."),
+        CurriculumUnit("s2_u22", 22, CourseSection.SECTION_2, "Pets & Animals", "Hund/Hunde, Katze/Katzen, Haustier, plural endings (-e, -n, -en, -er, -s)", "All plural nouns in German share the article 'die' in the nominative case."),
+        CurriculumUnit("s2_u23", 23, CourseSection.SECTION_2, "Can & Must (Modals 1)", "können (kann), müssen (muss) + infinitive verb at the end of the sentence", "Modal verbs push the main action verb to the very end: 'Ich muss heute arbeiten'."),
+        CurriculumUnit("s2_u24", 24, CourseSection.SECTION_2, "Want & May (Modals 2)", "wollen (will), dürfen (darf), sollen (soll) + polite vs. direct phrasing", "Use 'ich möchte' for polite requests and 'ich will' for strong personal intentions."),
 
-        // A2: Everyday Life (9 Units)
-        CurriculumUnit("a2_15", 15, CefrStage.A2, "Talking About Yesterday", "Perfekt with haben: habe gearbeitet/gemacht/gegessen/gelernt", "Spoken German uses Perfekt ('ich habe gemacht') for almost all past stories."),
-        CurriculumUnit("a2_16", 16, CefrStage.A2, "Movement in the Past", "Perfekt with sein: bin gegangen/gefahren/geblieben, war, hatte", "Verbs of movement or state change use 'sein' instead of 'haben' in Perfekt."),
-        CurriculumUnit("a2_17", 17, CefrStage.A2, "Natural Dative", "mir/dir/Ihnen, mit dem/der, helfen, gefallen", "Certain everyday verbs like 'helfen' and 'danken' always take the dative."),
-        CurriculumUnit("a2_18", 18, CefrStage.A2, "Giving Reasons (weil & aber)", "Subordinate word order with weil (verb at end) vs aber", "'weil' sends the verb to the end, while 'aber' keeps normal word order."),
-        CurriculumUnit("a2_19", 19, CefrStage.A2, "Comparisons & Preferences", "besser als, genauso wie, lieber, am liebsten", "Use 'gern / lieber / am liebsten' instead of trying to translate 'like doing' literally."),
-        CurriculumUnit("a2_20", 20, CefrStage.A2, "Appointments & Plans", "Hätten Sie Zeit?, am Samstag klappt es nicht, Termin", "Punctuality ('Pünktlichkeit') is valued—arriving 5 minutes early is normal."),
-        CurriculumUnit("a2_21", 21, CefrStage.A2, "Apartment & Landlord", "Die Heizung geht nicht, Miete, Kaution, Nachbarn", "German quiet hours ('Ruhezeit') apply at night and all day on Sundays."),
-        CurriculumUnit("a2_22", 22, CefrStage.A2, "Travel Delays & Complaints", "Verspätung, umbuchen, Anschluss verpasst", "Direct, polite phrasing with 'Entschuldigung' works best at train counters."),
-        CurriculumUnit("a2_23", 23, CefrStage.A2, "Work & Reflexive Verbs", "sich freuen, sich ärgern, sich treffen, Feierabend", "'Feierabend' is the celebrated moment when the workday officially ends."),
+        // ==================== SECTION 3: A1+ TRAVELER (Units 25-36) ====================
+        CurriculumUnit("s3_u25", 25, CourseSection.SECTION_3, "Daily Routine & Verb-2nd", "Heute arbeite ich, Morgen lerne ich Deutsch, zuerst, dann, danach", "When time starts a sentence, the verb stays 2nd and the subject moves to 3rd."),
+        CurriculumUnit("s3_u26", 26, CourseSection.SECTION_3, "Morning Separable Verbs", "aufstehen, aufwachen, anfangen, anziehen, mitnehmen", "Separable prefixes jump to the very end: 'Ich stehe um sieben Uhr auf'."),
+        CurriculumUnit("s3_u27", 27, CourseSection.SECTION_3, "Errands & Calls", "einkaufen, anrufen, zurückkommen, abholen, zumachen, aufmachen", "'Anrufen' takes the accusative: 'Ich rufe meinen Bruder an'."),
+        CurriculumUnit("s3_u28", 28, CourseSection.SECTION_3, "Weather & Seasons", "es regnet, es schneit, die Sonne scheint, warm, kalt, windig, Frühling–Winter", "Weather expressions almost always start with 'es': 'Es ist heute sehr kalt'."),
+        CurriculumUnit("s3_u29", 29, CourseSection.SECTION_3, "Public Transport", "Zug, Bus, Straßenbahn, Fahrkarte, Gleis, abfahren, umsteigen, mit dem Zug", "Regional and city transit run on honor systems—validate paper tickets before boarding."),
+        CurriculumUnit("s3_u30", 30, CourseSection.SECTION_3, "Accusative Deep Dive", "den/einen/keinen/meinen + personal pronouns (mich, dich, ihn, sie, es)", "Only masculine singular changes from nominative to accusative (der -> den)."),
+        CurriculumUnit("s3_u31", 31, CourseSection.SECTION_3, "Groceries & Quantities", "Supermarkt, Bäckerei, ein Kilo, eine Flasche, ein Stück, bezahlen, bar, Karte", "Bring your own reusable shopping bag ('Beutel') to German supermarkets."),
+        CurriculumUnit("s3_u32", 32, CourseSection.SECTION_3, "Doctor & Symptoms", "Mir tut ... weh, Kopfschmerzen, Fieber, Husten, Termin, Apotheke, Rezept", "Prescription and over-the-counter medicines are sold at an 'Apotheke'."),
+        CurriculumUnit("s3_u33", 33, CourseSection.SECTION_3, "Making Invitations", "Hast du Zeit?, Komm doch vorbei, Lust haben auf, treffen, Kino, Party", "'Lust haben' is the everyday way to say you feel like doing something."),
+        CurriculumUnit("s3_u34", 34, CourseSection.SECTION_3, "Polite Imperative", "Komm!, Sag mir!, Warten Sie bitte!, Gehen wir!, Nehmen Sie Platz!", "Adding 'bitte' or 'mal' softens German commands so they sound friendly."),
+        CurriculumUnit("s3_u35", 35, CourseSection.SECTION_3, "Formal 'Sie' vs. Informal 'du'", "Wie heißen Sie?, Woher kommen Sie?, Ihr/Ihre vs. dein/deine", "Default to 'Sie' with strangers, officials, and coworkers until invited to use 'du'."),
+        CurriculumUnit("s3_u36", 36, CourseSection.SECTION_3, "Section 3 Travel Challenge", "Full A1 survival scenarios: station tickets, pharmacy, supermarket & café", "At A1+, handling short unexpected follow-up questions matters more than perfect grammar."),
 
-        // B1: Fluency (9 Units)
-        CurriculumUnit("b1_24", 24, CefrStage.B1, "Expressing Opinions (dass)", "Ich finde, dass..., Meiner Meinung nach...", "Direct, clear opinions are appreciated in German workplace discussions."),
-        CurriculumUnit("b1_25", 25, CefrStage.B1, "Polite Requests (Konjunktiv II)", "würde, könnte, hätte, wäre in polite questions", "'Könnten Sie...' softens requests politely in formal situations."),
-        CurriculumUnit("b1_26", 26, CefrStage.B1, "Conditions & Contrast", "wenn, obwohl, trotzdem, deshalb word order", "'trotzdem' and 'deshalb' take position 1 and trigger verb inversion."),
-        CurriculumUnit("b1_27", 27, CefrStage.B1, "Relative Clauses", "der Mann, der... / die Sache, die...", "Relative pronouns match the noun's gender and send the clause verb to the end."),
-        CurriculumUnit("b1_28", 28, CefrStage.B1, "Job Interview & Career", "Formal Sie, Stärken, Erfahrung, Bewerbung", "Always stick to formal 'Sie' in interviews unless explicitly offered 'du'."),
-        CurriculumUnit("b1_29", 29, CefrStage.B1, "Tech & Society Discussion", "einerseits ... andererseits, Vor- und Nachteile", "Balancing both sides with 'einerseits... andererseits' is classic B1 structure."),
-        CurriculumUnit("b1_30", 30, CefrStage.B1, "Past Storytelling", "Präteritum basics, als vs wenn, nachdem", "Use 'als' for one-time past events and 'wenn' for repeated or future events."),
-        CurriculumUnit("b1_31", 31, CefrStage.B1, "German Office & Bank Calls", "Formal problem solving, passive basics (wird gemacht)", "Keep reference numbers ready when calling a German 'Amt' or bank."),
-        CurriculumUnit("b1_32", 32, CefrStage.B1, "B1 Fluency Conversation", "Spontaneous B1 dialogue: plan, explain & discuss", "Focus on steady flow and paraphrasing when a specific word slips your mind.")
+        // ==================== SECTION 4: A2 CONVERSATIONAL (Units 37-48) ====================
+        CurriculumUnit("s4_u37", 37, CourseSection.SECTION_4, "Yesterday with 'haben' (Perfekt 1)", "habe gemacht, gearbeitet, gekauft, gelernt, gegessen, getrunken", "Spoken German uses Perfekt for almost all past events, placing the participle at the end."),
+        CurriculumUnit("s4_u38", 38, CourseSection.SECTION_4, "Movement Past with 'sein' (Perfekt 2)", "bin gegangen, gefahren, geflogen, geblieben, aufgestanden", "Verbs of motion from A to B or state change pair with 'sein' instead of 'haben'."),
+        CurriculumUnit("s4_u39", 39, CourseSection.SECTION_4, "Simple Past of 'sein' & 'haben'", "ich war, du warst, wir waren, ich hatte, du hattest, es gab", "Even in casual speech, Germans prefer 'war' and 'hatte' over Perfekt for sein/haben."),
+        CurriculumUnit("s4_u40", 40, CourseSection.SECTION_4, "Natural Dative Verbs", "mir, dir, ihm, ihr, Ihnen + helfen, danken, gefallen, gehören, schmecken", "Verbs like 'helfen' and 'danken' always take a dative object: 'Ich helfe dir'."),
+        CurriculumUnit("s4_u41", 41, CourseSection.SECTION_4, "Dative Prepositions", "mit, nach, aus, zu, von, bei, seit + dem/der/den (+ -n in plural)", "'Mit dem Bus', 'zu Hause', and 'bei meiner Familie' are high-frequency dative chunks."),
+        CurriculumUnit("s4_u42", 42, CourseSection.SECTION_4, "Two-Way Prepositions", "in, auf, an, unter, neben: Wo? (Dative) vs. Wohin? (Accusative)", "Static location takes Dative ('im Park'); movement into a place takes Accusative ('in den Park')."),
+        CurriculumUnit("s4_u43", 43, CourseSection.SECTION_4, "Giving Reasons with 'weil'", "weil sends the conjugated verb to the end vs. denn/aber keeping normal order", "Pause slightly before 'weil' and hold the verb until the very end of the clause."),
+        CurriculumUnit("s4_u44", 44, CourseSection.SECTION_4, "Comparisons & Preferences", "schneller als, genauso gut wie, besser, lieber, am liebsten", "Use 'als' for unequal comparisons and 'wie' for equal ones."),
+        CurriculumUnit("s4_u45", 45, CourseSection.SECTION_4, "Appointments & Rescheduling", "Hätten Sie Zeit?, am Samstag klappt es nicht, verschieben, absagen", "Germans appreciate early notice when rescheduling a 'Termin'."),
+        CurriculumUnit("s4_u46", 46, CourseSection.SECTION_4, "Apartment & Landlord Calls", "Die Heizung geht nicht, Miete, Kaution, Nachbarn, reparieren, Ruhezeit", "Strict quiet hours ('Ruhezeit') apply at night and throughout Sundays."),
+        CurriculumUnit("s4_u47", 47, CourseSection.SECTION_4, "Travel Delays & Complaints", "Verspätung, Anschluss verpasst, umbuchen, sich beschweren, Erstattung", "Staying calm and stating exact train numbers speeds up DB service counter help."),
+        CurriculumUnit("s4_u48", 48, CourseSection.SECTION_4, "Work & Reflexive Verbs", "sich freuen, sich ärgern, sich treffen, sich beeilen, Feierabend, Überstunden", "'Feierabend' marks the daily transition from work to personal free time."),
+
+        // ==================== SECTION 5: B1 FLUENCY (Units 49-60) ====================
+        CurriculumUnit("s5_u49", 49, CourseSection.SECTION_5, "Opinions & 'dass'-Clauses", "Ich finde, dass..., Ich glaube, dass..., Meiner Meinung nach...", "'dass' kicks the conjugated verb to the end, letting you express nuanced opinions."),
+        CurriculumUnit("s5_u50", 50, CourseSection.SECTION_5, "Polite Konjunktiv II", "würde, könnte, hätte, wäre + polite requests and soft suggestions", "'Könnten Sie mir helfen?' sounds much more natural and polite than a direct command."),
+        CurriculumUnit("s5_u51", 51, CourseSection.SECTION_5, "Hypothetical Wishes (wenn)", "Wenn ich mehr Zeit hätte, würde ich..., falls, sonst", "When the 'wenn' clause comes first, the main clause starts immediately with its verb."),
+        CurriculumUnit("s5_u52", 52, CourseSection.SECTION_5, "Contrast: obwohl & trotzdem", "obwohl (verb at end) vs. trotzdem/deshalb (verb in position 2)", "'obwohl' is a subordinate conjunction; 'trotzdem' and 'deshalb' act like adverbs."),
+        CurriculumUnit("s5_u53", 53, CourseSection.SECTION_5, "Relative Clauses (Nominative/Accusative)", "der Mann, der..., die Frau, die..., das Buch, das..., den ich kenne", "Relative pronouns agree in gender/number with the noun and in case with their own clause."),
+        CurriculumUnit("s5_u54", 54, CourseSection.SECTION_5, "Infinitive Clauses (um...zu / ohne...zu)", "Ich lerne Deutsch, um in Berlin zu arbeiten, statt...zu, vergessen zu", "Use 'um ... zu' to express purpose ('in order to') when both clauses share the same subject."),
+        CurriculumUnit("s5_u55", 55, CourseSection.SECTION_5, "Past Storytelling (Präteritum & als/wenn)", "als (one-time past) vs. wenn (repeated/future), nachdem, bevor, während", "Use 'als' for single completed past events: 'Als ich ein Kind war...'."),
+        CurriculumUnit("s5_u56", 56, CourseSection.SECTION_5, "Job Interviews & Career", "Bewerbung, Stärken, Schwächen, Erfahrung, Teamarbeit, Gehaltsvorstellung", "Use clear concrete examples and formal 'Sie' throughout German interviews."),
+        CurriculumUnit("s5_u57", 57, CourseSection.SECTION_5, "Technology & Modern Life", "einerseits ... andererseits, Vor- und Nachteile, Datenschutz, künstliche Intelligenz", "Privacy ('Datenschutz') is a major cultural and everyday topic in Germany."),
+        CurriculumUnit("s5_u58", 58, CourseSection.SECTION_5, "Passive Voice Basics", "wird gemacht, wurde gebaut, kann repariert werden (Vorgangspassiv)", "Passive shifts focus from who did the action to the process or result itself."),
+        CurriculumUnit("s5_u59", 59, CourseSection.SECTION_5, "German Office & Bank Calls", "Anmeldung, Konto eröffnen, Formular, Unterlagen, nachfragen, Bescheid geben", "Keep customer numbers ('Kundennummer') ready before calling German offices or banks."),
+        CurriculumUnit("s5_u60", 60, CourseSection.SECTION_5, "Goethe B1 Fluency Capstone", "Spontaneous B1 discussion: plan an event, explain an opinion & handle follow-ups", "True B1 fluency means paraphrasing smoothly when an exact word slips your mind.")
     )
 
     fun pickNextPlan(
-        unitRuns: Map<String, Int>,
+        progressMap: Map<String, UnitProgress>,
         allWords: List<VocabWord>,
         checkpoint: SessionCheckpoint?,
         nowMs: Long = System.currentTimeMillis()
     ): BackgroundPlan {
-        val currentUnit = units.firstOrNull { (unitRuns[it.id] ?: 0) < 3 } ?: units.last()
-        val runs = unitRuns[currentUnit.id] ?: 0
+        val currentUnit = units.firstOrNull { unit ->
+            val p = progressMap[unit.id]
+            p == null || !p.isUnitMastered
+        } ?: units.last()
 
+        val progress = progressMap[currentUnit.id] ?: UnitProgress(unitId = currentUnit.id)
+        val lesson = progress.currentLesson
+
+        val unitWords = allWords.filter { it.unitId == currentUnit.id }
         val dueWords = allWords
             .filter { it.isDue(nowMs) }
             .sortedBy { it.recallProbability(nowMs) }
+
+        val weakReviewWords = (
+            unitWords.filter { it.isWeak || it.isDue(nowMs) } +
+                dueWords
+            ).distinctBy { it.german.lowercase() }
 
         val learningWords = allWords
             .filter { it.isLearning }
@@ -186,37 +292,20 @@ object BackgroundCurriculum {
 
         val activeCheckpoint = checkpoint?.takeIf {
             it.unitId == currentUnit.id &&
+                it.lessonStep == lesson.stepNumber &&
                 (it.lastSummary.isNotBlank() || it.recentExchanges.isNotEmpty())
-        }
-
-        if (activeCheckpoint == null && dueWords.size >= 6) {
-            return BackgroundPlan(
-                unit = currentUnit,
-                phase = LessonPhase.HLR_REVIEW,
-                masteryStep = runs,
-                learningWords = learningWords.take(8),
-                dueWords = dueWords.take(8),
-                knownWords = knownWords.take(300),
-                checkpoint = null,
-                isReviewSession = true
-            )
-        }
-
-        val phase = when (runs) {
-            0 -> LessonPhase.LEARN_FIRST
-            1 -> LessonPhase.INTERLEAVED_DRILL
-            else -> LessonPhase.REAL_DIALOGUE
         }
 
         return BackgroundPlan(
             unit = currentUnit,
-            phase = phase,
-            masteryStep = runs,
-            learningWords = learningWords.take(8),
-            dueWords = dueWords.take(5),
+            lesson = lesson,
+            progress = progress,
+            unitWords = unitWords.take(20),
+            weakReviewWords = weakReviewWords.take(10),
+            learningWords = learningWords.take(12),
+            dueWords = dueWords.take(8),
             knownWords = knownWords.take(300),
-            checkpoint = activeCheckpoint,
-            isReviewSession = false
+            checkpoint = activeCheckpoint
         )
     }
 }
