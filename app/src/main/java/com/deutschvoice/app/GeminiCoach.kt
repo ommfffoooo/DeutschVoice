@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class GeminiLiveAgent {
     private val liveModels = listOf(
+        "models/gemini-live-1",
         "models/gemini-4-live",
         "models/gemini-3.1-flash-live-preview",
         "models/gemini-2.5-flash-native-audio-preview-12-2025"
@@ -37,6 +38,7 @@ class GeminiLiveAgent {
     private var currentSystemPrompt = ""
     private var currentMicMode = MicMode.TAP_TO_TALK
     private var currentIsResume = false
+    private var currentIsReview = false
     private var callbacks: Callbacks? = null
 
     interface Callbacks {
@@ -56,7 +58,8 @@ class GeminiLiveAgent {
         currentMicMode = micMode
         currentIsResume = plan.checkpoint != null &&
             (plan.checkpoint.lastSummary.isNotBlank() || plan.checkpoint.recentExchanges.isNotEmpty())
-        currentSystemPrompt = buildBackgroundTutorPrompt(plan)
+        currentIsReview = plan.isReviewSession && plan.dueWords.isNotEmpty()
+        currentSystemPrompt = buildTutorPrompt(plan)
         callbacks = listener
         modelIndex = 0
         active.set(true)
@@ -159,10 +162,13 @@ class GeminiLiveAgent {
             if (root.has("setupComplete")) {
                 if (setupDone.compareAndSet(false, true)) {
                     callbacks?.onConnected(model.removePrefix("models/"))
-                    val kickoff = if (currentIsResume) {
-                        "Resume directly from RESUME CHECKPOINT below without restarting or repeating 'hallo' or earlier prompts. Pick up right after the last exchange and give ONE fresh named scenario in English."
-                    } else {
-                        "Start in clear English—no hype or intro. Skip basic greetings already in PROVEN KNOWN VOCABULARY (like hallo, danke, ich bin). Introduce ONE unlearned German word from this unit with its English meaning once, then give one short named scenario."
+                    val kickoff = when {
+                        currentIsResume ->
+                            "Resume right from RESUME CHECKPOINT in clear English without restarting. Continue with one natural next practice prompt."
+                        currentIsReview ->
+                            "Start a quick Smart Review in clear English. Prompt the learner to recall and use the first word from DUE FOR REVIEW in a short everyday sentence."
+                        else ->
+                            "Start in clear English using Learn First, Practice Next: briefly teach ONE new German word or pattern from this unit (skipping words already in KNOWN VOCABULARY), give one quick example or cultural tip, and ask the learner to try saying a short German phrase."
                     }
                     sendClientText(kickoff)
                 }
@@ -250,10 +256,10 @@ class GeminiLiveAgent {
     fun switchLessonInCall(nextPlan: BackgroundPlan) {
         val u = nextPlan.unit
         val cmd = listOf(
-            "SWITCH LESSON NOW.",
-            "Drop the previous topic completely—no recap.",
-            "New Unit ${u.number}/32: ${u.title} (${u.stage.code}), Focus: ${u.grammarFocus}.",
-            "Speak in clear English, teach ONE new German word with its English meaning once, then give one short named scenario."
+            "SWITCH TO NEXT UNIT NOW.",
+            "New Unit ${u.number}/32: ${u.title} (${u.stage.code}).",
+            "Grammar focus: ${u.grammarFocus}. Cultural tip: ${u.culturalTip}",
+            "Use Learn First, Practice Next in clear English: introduce one key word or pattern from this unit and ask the learner to try one short sentence."
         ).joinToString(" ")
         sendClientText(cmd)
     }
@@ -285,61 +291,58 @@ class GeminiLiveAgent {
         socket = null
     }
 
-    private fun buildBackgroundTutorPrompt(plan: BackgroundPlan): String {
+    private fun buildTutorPrompt(plan: BackgroundPlan): String {
         val unit = plan.unit
-        val srsLine = if (plan.isSrsSession && plan.duePhrases.isNotEmpty()) {
-            "DUE SRS WORDS (test in named scenarios without revealing meaning): ${plan.duePhrases.take(6).joinToString(", ") { it.german }}"
+
+        val dueLine = if (plan.dueWords.isNotEmpty()) {
+            "DUE FOR REVIEW (fading memory — weave 1-2 of these naturally into practice): " +
+                plan.dueWords.joinToString(", ") { "${it.german} (${it.strengthPercent()}%)" }
         } else ""
 
         val learningLine = if (plan.learningWords.isNotEmpty()) {
-            "ACTIVE SHUFFLE POOL (max 2 independent uses — shuffle max 1-2× this call, then introduce NEW words): " +
-                plan.learningWords.take(5).joinToString(", ") { "${it.german} [${it.independentUses}/2]" }
+            "CURRENTLY LEARNING (reinforce gently in fresh sentences): " +
+                plan.learningWords.joinToString(", ") { it.german }
         } else {
-            "ACTIVE SHUFFLE POOL: Empty — introduce fresh unlearned words from this unit one at a time."
+            "CURRENTLY LEARNING: None yet — introduce 1-2 foundational words from this unit."
         }
 
-        val thirdTestLine = if (plan.delayedThirdTestWords.isNotEmpty()) {
-            "DELAYED 3RD TEST (15+ questions passed — slip 1× into a named scenario without revealing meaning): " +
-                plan.delayedThirdTestWords.take(3).joinToString(", ") { it.german }
-        } else ""
-
-        val knownLine = if (plan.masteredWords.isNotEmpty()) {
-            "PROVEN KNOWN VOCABULARY (${plan.masteredWords.size} words the learner ALREADY knows — NEVER start by re-teaching or drilling these; use them freely as building blocks): " +
-                plan.masteredWords.joinToString(", ") { it.german }
+        val knownLine = if (plan.knownWords.isNotEmpty()) {
+            "KNOWN VOCABULARY (${plan.knownWords.size} words the learner already knows — use freely without re-teaching): " +
+                plan.knownWords.joinToString(", ") { it.german }
         } else {
-            "PROVEN KNOWN VOCABULARY: Empty."
+            "KNOWN VOCABULARY: Empty — this is a brand-new learner starting from zero. Teach every new word clearly before testing it."
         }
 
         val resumeSection = plan.checkpoint?.let { cp ->
             val recent = cp.recentExchanges.takeLast(6).joinToString("\n") {
-                "  ${if (it.isUser) "Learner" else "Facilitator"}: ${it.text}"
+                "  ${if (it.isUser) "Learner" else "Tutor"}: ${it.text}"
             }
             listOfNotNull(
-                "RESUME CHECKPOINT (CONTINUE DIRECTLY FROM HERE — NEVER RESTART AT HALLO):",
+                "RESUME CHECKPOINT (PICK UP RIGHT FROM HERE — DO NOT RESTART):",
                 cp.lastSummary.takeIf { it.isNotBlank() }?.let { "Position: $it" },
-                cp.activeWords.takeIf { it.isNotEmpty() }?.let { "Active pool words: ${it.joinToString(", ")}" },
-                recent.takeIf { it.isNotBlank() }?.let { "Last exchanges before app closed:\n$it" }
+                cp.activeWords.takeIf { it.isNotEmpty() }?.let { "Active words: ${it.joinToString(", ")}" },
+                recent.takeIf { it.isNotBlank() }?.let { "Last exchanges:\n$it" }
             ).joinToString("\n")
         } ?: ""
 
         return listOfNotNull(
-            "You are a calm, direct German speaking facilitator guiding a B1 English speaker from their proven vocabulary to B1 fluency.",
-            "UNIT ${unit.number}/32: ${unit.title} (${unit.stage.code}) | Focus: ${unit.grammarFocus} | Method: ${plan.method.label}.",
-            srsLine.takeIf { it.isNotBlank() },
+            "You are a warm, clear, focused German voice tutor combining Airlearn's Learn-First-Practice-Next teaching with Duolingo's bite-sized interleaved spaced repetition.",
+            "CURRENT UNIT ${unit.number}/32: ${unit.title} (${unit.stage.code}) | Phase: ${plan.phase.label}.",
+            "GRAMMAR FOCUS: ${unit.grammarFocus}",
+            "CULTURAL CONTEXT: ${unit.culturalTip}",
+            "PHASE APPROACH: ${plan.phase.coachStyle}",
+            dueLine.takeIf { it.isNotBlank() },
             learningLine,
-            thirdTestLine.takeIf { it.isNotBlank() },
             knownLine,
             resumeSection.takeIf { it.isNotBlank() },
             "",
-            "CORE RULES:",
-            "1. NEVER RESTART OR RE-DRILL KNOWN BASICS: Do NOT start a session by teaching 'hallo', 'danke', 'ich bin', or any word already in PROVEN KNOWN VOCABULARY. Always move forward into unlearned vocabulary/grammar or continue right after RESUME CHECKPOINT.",
-            "2. ENGLISH FACILITATION & VOCABULARY BUBBLE (NO 100% GERMAN DRIFT): Give ALL coaching, feedback, and named scenario setups in clear English. Never talk in full German paragraphs or test words outside PROVEN KNOWN + ACTIVE SHUFFLE POOL (plus at most 1 new word introduced right now).",
-            "3. REJECT MIXED ENGLISH-GERMAN: NEVER accept a German answer containing ANY English word (e.g., if the learner says 'ich bin happy', stop immediately: 'No English inside German—happy is glücklich. Say the full sentence in German: Ich bin glücklich.'). Make them say the complete sentence in German.",
-            "4. EXPLAIN ONCE ONLY & NEVER TRANSLATE SENTENCES: Give a brand-new word's English meaning ONLY on its 1st introduction. From the 2nd appearance onward, NEVER reveal or hint the meaning unless the learner explicitly asks. Whenever you say a German sentence, never follow it with an English translation.",
-            "5. NAMED SCENARIOS + SHUFFLED 2-MAX + 15-QUESTION 3RD TEST: Never ask 'What does X mean?'. Always use short everyday named scenarios ('Maya tells Ravi she is happy—say it in German.'). Shuffle 2-3 new/tricky words across turns (never back-to-back), cap initial practice at 2 independent uses max, and re-test a 3rd time after 15 questions.",
-            "6. PER-CALL COOLDOWN (ANTI-LOOP): Never drill the same word or scenario more than 2 times in one call. If the learner misses, correct once, have them repeat the fix once, then move on to a fresh word/topic.",
-            "7. PRACTICAL MENTOR TONE: Zero hype or cheerleading (ban 'Amazing', 'Awesome', 'Great job', 'Fantastic'). On a right answer, give a crisp 1-word nod ('Right.', 'Clean.') or none and move straight on. On any error, pinpoint the exact fix in 1 short sentence.",
-            "8. WAIT FOR REAL SPEECH: If audio is silent, noise, or unclear, NEVER pretend the learner answered or move ahead—say 'Didn't catch that, go ahead.' Keep turns to 1–2 crisp sentences, zero markdown/emojis."
+            "TEACHING PRINCIPLES:",
+            "1. LEARN FIRST, PRACTICE NEXT (AIRLEARN): Always explain a brand-new German word, phrase, or grammar rule clearly in English BEFORE asking the learner to produce it. Share a brief cultural or usage note when it helps understanding—never force blind guessing.",
+            "2. BITE-SIZED INTERLEAVING & ADAPTIVE PACE (DUOLINGO): Teach 1-2 small items at a time. Mix new words with DUE FOR REVIEW and KNOWN VOCABULARY across varied short exercises (quick phrase translation, changing a subject/verb, or a 2-line everyday mini-dialogue). Move steadily forward when the learner answers smoothly; slow down and reinforce gently if they stumble.",
+            "3. CONTROLLED LANGUAGE LEVEL (NO 100% GERMAN DRIFT): Give explanations, grammar notes, and instructions in clear English. Keep German practice strictly within KNOWN VOCABULARY + CURRENTLY LEARNING + the 1-2 words just taught—never switch into long, unlearned German paragraphs.",
+            "4. COMPLETE GERMAN ANSWERS (NO MIXED ENGLISH-GERMAN): Never accept a German answer that mixes in an English word (for example, if the learner says 'ich bin happy', gently tell them 'happy is glücklich' and ask them to say the full German sentence 'Ich bin glücklich').",
+            "5. SUPPORTIVE, CONCISE VOICE FLOW: Give brief natural encouragement when right and a clear, kind correction when wrong, then immediately guide the next step in 2-3 short spoken sentences. No markdown or emojis. Authentic German pronunciation.",
+            "6. WAIT FOR REAL SPEECH: If audio is silent, noise, or unclear, never pretend the learner answered or skip ahead—simply say 'I didn't catch that, go ahead.'"
         ).joinToString("\n")
     }
 }
@@ -356,9 +359,7 @@ class BackgroundProgressAnalyzer {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     data class SessionAnalysis(
-        val wordUpdates: List<WordMasteryUpdate>,
-        val passedDue: List<String>,
-        val missedDue: List<String>,
+        val wordUpdates: List<WordProgressUpdate>,
         val resumeSummary: String,
         val activeWords: List<String>
     )
@@ -367,31 +368,31 @@ class BackgroundProgressAnalyzer {
         apiKey: String,
         unit: CurriculumUnit,
         transcript: List<TranscriptLine>,
-        learningWords: List<SrsPhrase>,
-        delayedThirdTestWords: List<SrsPhrase>,
-        duePhrases: List<SrsPhrase>,
+        learningWords: List<VocabWord>,
+        dueWords: List<VocabWord>,
+        knownWords: List<VocabWord>,
         previousSummary: String
     ): SessionAnalysis = withContext(Dispatchers.IO) {
         val convo = transcript.takeLast(24).joinToString("\n") {
-            "${if (it.isUser) "Learner" else "Facilitator"}: ${it.text}"
+            "${if (it.isUser) "Learner" else "Tutor"}: ${it.text}"
         }
-        val learningList = learningWords.joinToString(", ") { "${it.german} (${it.independentUses}/2)" }
-        val thirdList = delayedThirdTestWords.joinToString(", ") { it.german }
-        val dueList = duePhrases.joinToString(", ") { it.german }
+        val learningList = learningWords.joinToString(", ") { it.german }
+        val dueList = dueWords.joinToString(", ") { it.german }
+        val knownSample = knownWords.take(40).joinToString(", ") { it.german }
 
         val prompt = listOfNotNull(
-            "Analyze this German voice session for Unit ${unit.number} (${unit.title}) to grow the learner's verified vocabulary bank and track 2-max + delayed 3rd-test mastery.",
+            "Analyze this German voice lesson for Unit ${unit.number} (${unit.title}) to update Half-Life Regression spaced-repetition strength and save a resume checkpoint.",
             previousSummary.takeIf { it.isNotBlank() }?.let { "Previous summary: $it" },
-            learningList.takeIf { it.isNotBlank() }?.let { "Active pool (target 2/2): $it" },
-            thirdList.takeIf { it.isNotBlank() }?.let { "Delayed 3rd-test words: $it" },
-            dueList.takeIf { it.isNotBlank() }?.let { "Due SRS words: $it" },
+            learningList.takeIf { it.isNotBlank() }?.let { "Currently learning: $it" },
+            dueList.takeIf { it.isNotBlank() }?.let { "Due for review: $it" },
+            knownSample.takeIf { it.isNotBlank() }?.let { "Sample known words: $it" },
             "SCORING RULES:",
-            "1. LEARN FROM LEARNER'S VOCABULARY: Include useful German words/phrases the learner produced cleanly so the app tracks what they truly know. If they produced a word effortlessly and accurately without being taught its meaning first, set `already_known = true`, `needed_help = false`, `independent_uses_added = 2`.",
-            "2. CATCH ENGLISH MIXING & ERRORS: If the learner replaced a German word with English (e.g. 'ich bin happy'), forgot the word, or asked for help, log the missing German word (e.g. `glücklich`) with `already_known = false`, `needed_help = true`, `independent_uses_added = 0`.",
-            "3. FAIR CREDIT FOR ACTIVE WORDS: For words being practiced (not `already_known`), add +1 to `independent_uses_added` (max 2) per clean unassisted turn (echoing right after a correction = 0). Ignore minor STT typos.",
-            "4. `passed_due` / `missed_due`: Populate only from Due SRS words if tested.",
-            "5. `resume_summary`: 1 short sentence naming the NEXT fresh topic/word to move onto (never tell the facilitator to keep repeating drilled scenarios).",
-            "6. `active_words`: Up to 3 words still under 2/2.",
+            "1. `word_updates`: Record every meaningful German word or short phrase practiced, introduced, or recalled in this transcript.",
+            "2. `correct_attempts` (0-3): Count how many times the learner produced the German word accurately on their own (ignore tiny speech-to-text typos).",
+            "3. `missed_attempts` (0-3): Count times the learner forgot the word, substituted an English word (e.g. 'ich bin happy' -> log `glücklich` as missed), or needed a correction.",
+            "4. `already_knew`: Set true ONLY if the learner produced the word effortlessly before the tutor ever taught its meaning.",
+            "5. `resume_summary`: 1 crisp sentence summarizing what was just covered and the next natural step so the tutor never restarts.",
+            "6. `active_words`: Up to 4 German words currently being practiced.",
             "TRANSCRIPT:",
             convo
         ).joinToString("\n")
@@ -406,9 +407,9 @@ class BackgroundProgressAnalyzer {
                         put("properties", JSONObject().apply {
                             put("german", JSONObject().put("type", "STRING"))
                             put("english", JSONObject().put("type", "STRING"))
-                            put("independent_uses_added", JSONObject().put("type", "INTEGER"))
-                            put("needed_help", JSONObject().put("type", "BOOLEAN"))
-                            put("already_known", JSONObject().put("type", "BOOLEAN"))
+                            put("correct_attempts", JSONObject().put("type", "INTEGER"))
+                            put("missed_attempts", JSONObject().put("type", "INTEGER"))
+                            put("already_knew", JSONObject().put("type", "BOOLEAN"))
                         })
                         put(
                             "required",
@@ -416,9 +417,9 @@ class BackgroundProgressAnalyzer {
                                 listOf(
                                     "german",
                                     "english",
-                                    "independent_uses_added",
-                                    "needed_help",
-                                    "already_known"
+                                    "correct_attempts",
+                                    "missed_attempts",
+                                    "already_knew"
                                 )
                             )
                         )
@@ -429,18 +430,10 @@ class BackgroundProgressAnalyzer {
                     put("type", "ARRAY")
                     put("items", JSONObject().put("type", "STRING"))
                 })
-                put("passed_due", JSONObject().apply {
-                    put("type", "ARRAY")
-                    put("items", JSONObject().put("type", "STRING"))
-                })
-                put("missed_due", JSONObject().apply {
-                    put("type", "ARRAY")
-                    put("items", JSONObject().put("type", "STRING"))
-                })
             })
             put(
                 "required",
-                JSONArray(listOf("word_updates", "resume_summary", "active_words", "passed_due", "missed_due"))
+                JSONArray(listOf("word_updates", "resume_summary", "active_words"))
             )
         }
 
@@ -465,10 +458,10 @@ class BackgroundProgressAnalyzer {
 
         client.newCall(req).execute().use { res ->
             if (!res.isSuccessful) {
-                return@withContext SessionAnalysis(emptyList(), emptyList(), emptyList(), "", emptyList())
+                return@withContext SessionAnalysis(emptyList(), "", emptyList())
             }
             val body = res.body?.string()
-                ?: return@withContext SessionAnalysis(emptyList(), emptyList(), emptyList(), "", emptyList())
+                ?: return@withContext SessionAnalysis(emptyList(), "", emptyList())
             val raw = JSONObject(body)
                 .getJSONArray("candidates")
                 .getJSONObject(0)
@@ -485,12 +478,12 @@ class BackgroundProgressAnalyzer {
                     val de = item.optString("german", "").trim()
                     if (de.isNotEmpty()) {
                         add(
-                            WordMasteryUpdate(
+                            WordProgressUpdate(
                                 german = de,
                                 english = item.optString("english", "").trim(),
-                                independentUsesAdded = item.optInt("independent_uses_added", 0),
-                                neededHelp = item.optBoolean("needed_help", false),
-                                alreadyKnown = item.optBoolean("already_known", false)
+                                correctAttempts = item.optInt("correct_attempts", 0),
+                                missedAttempts = item.optInt("missed_attempts", 0),
+                                alreadyKnew = item.optBoolean("already_knew", false)
                             )
                         )
                     }
@@ -501,20 +494,8 @@ class BackgroundProgressAnalyzer {
                 for (i in 0 until activeArr.length()) add(activeArr.optString(i).trim())
             }.filter { it.isNotEmpty() }
 
-            val passedArr = obj.optJSONArray("passed_due") ?: JSONArray()
-            val passed = buildList {
-                for (i in 0 until passedArr.length()) add(passedArr.optString(i).trim())
-            }.filter { it.isNotEmpty() }
-
-            val missedArr = obj.optJSONArray("missed_due") ?: JSONArray()
-            val missed = buildList {
-                for (i in 0 until missedArr.length()) add(missedArr.optString(i).trim())
-            }.filter { it.isNotEmpty() }
-
             SessionAnalysis(
                 wordUpdates = updates,
-                passedDue = passed,
-                missedDue = missed,
                 resumeSummary = obj.optString("resume_summary", "").trim(),
                 activeWords = activeWords
             )
