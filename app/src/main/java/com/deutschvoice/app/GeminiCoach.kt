@@ -27,12 +27,15 @@ class GeminiLiveAgent {
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
         .build()
 
     private var socket: WebSocket? = null
     private val active = AtomicBoolean(false)
     private val setupDone = AtomicBoolean(false)
+    private val activityOpen = AtomicBoolean(false)
+    private val sendLock = Any()
+
     private var modelIndex = 0
     private var currentApiKey = ""
     private var currentSystemPrompt = ""
@@ -49,7 +52,7 @@ class GeminiLiveAgent {
         fun onInterrupted()
         fun onTurnComplete()
         fun onError(message: String)
-        fun onClosed()
+        fun onClosed(code: Int, reason: String)
     }
 
     fun connect(apiKey: String, plan: BackgroundPlan, micMode: MicMode, listener: Callbacks) {
@@ -62,6 +65,7 @@ class GeminiLiveAgent {
         currentSystemPrompt = buildTutorPrompt(plan)
         callbacks = listener
         modelIndex = 0
+        activityOpen.set(false)
         active.set(true)
         openCurrentModel()
     }
@@ -69,6 +73,7 @@ class GeminiLiveAgent {
     private fun openCurrentModel() {
         if (!active.get()) return
         setupDone.set(false)
+        activityOpen.set(false)
         val model = liveModels[modelIndex]
         val url =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$currentApiKey"
@@ -110,23 +115,27 @@ class GeminiLiveAgent {
                         put("outputAudioTranscription", JSONObject())
                     })
                 }
-                webSocket.send(setupMsg.toString())
+                safeSend(webSocket, setupMsg.toString())
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleServerJson(webSocket, text, model)
+                handleServerJson(text, model)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                handleServerJson(webSocket, bytes.utf8(), model)
+                handleServerJson(bytes.utf8(), model)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
+                try {
+                    webSocket.close(1000, null)
+                } catch (_: Throwable) {
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!active.get()) return
+                activityOpen.set(false)
                 if (!setupDone.get() && modelIndex + 1 < liveModels.size) {
                     modelIndex++
                     openCurrentModel()
@@ -136,12 +145,13 @@ class GeminiLiveAgent {
                 if (!setupDone.get()) {
                     callbacks?.onError(reason.ifBlank { "Closed ($code)" })
                 } else {
-                    callbacks?.onClosed()
+                    callbacks?.onClosed(code, reason)
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!active.get()) return
+                activityOpen.set(false)
                 if (!setupDone.get() && modelIndex + 1 < liveModels.size) {
                     modelIndex++
                     openCurrentModel()
@@ -154,7 +164,7 @@ class GeminiLiveAgent {
         })
     }
 
-    private fun handleServerJson(webSocket: WebSocket, raw: String, model: String) {
+    private fun handleServerJson(raw: String, model: String) {
         if (!active.get()) return
         try {
             val root = JSONObject(raw)
@@ -176,9 +186,9 @@ class GeminiLiveAgent {
                         currentLesson == LessonType.GRAMMAR_BUILD ->
                             "Begin Lesson 2/7 Grammar & Patterns in clear English. Briefly explain the unit's grammar rule with one crisp example, then ask the learner to build their first German sentence."
                         currentLesson == LessonType.INTERLEAVED_PRACTICE ->
-                            "Begin Lesson 3/7 Mixed Practice in clear English. Give the first bite-sized speaking prompt blending this unit's words with earlier known/due words."
+                            "Begin Lesson 3/7 Mixed Practice in clear English. Give the first bite-sized speaking prompt focusing on the unlearned words/grammar of this unit blended with known words."
                         else ->
-                            "Begin Lesson 1/7 Vocab & Culture in clear English using Learn First, Practice Next: briefly teach ONE new German word or phrase from this unit (skipping words already in KNOWN VOCABULARY), add the brief cultural tip if helpful, and ask the learner to say one short German phrase."
+                            "Begin Lesson 1/7 Vocab & Culture in clear English using Learn First, Practice Next: briefly teach ONE unlearned German word or phrase from this unit (never re-teach words already in KNOWN VOCABULARY), add the brief cultural tip if helpful, and ask the learner to say one short German phrase."
                     }
                     sendClientText(kickoff)
                 }
@@ -217,46 +227,63 @@ class GeminiLiveAgent {
             if (sc.optBoolean("turnComplete", false)) {
                 callbacks?.onTurnComplete()
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun safeSend(ws: WebSocket?, payload: String): Boolean {
+        if (ws == null) return false
+        return try {
+            ws.send(payload)
+        } catch (_: Throwable) {
+            false
         }
     }
 
     fun sendActivityStart() {
         if (!active.get() || !setupDone.get()) return
-        val ws = socket ?: return
-        val msg = JSONObject().apply {
-            put("realtimeInput", JSONObject().apply {
-                put("activityStart", JSONObject())
-            })
+        synchronized(sendLock) {
+            if (!activityOpen.compareAndSet(false, true)) return
+            val msg = JSONObject().apply {
+                put("realtimeInput", JSONObject().apply {
+                    put("activityStart", JSONObject())
+                })
+            }
+            safeSend(socket, msg.toString())
         }
-        ws.send(msg.toString())
     }
 
     fun sendActivityEnd() {
         if (!active.get() || !setupDone.get()) return
-        val ws = socket ?: return
-        val msg = JSONObject().apply {
-            put("realtimeInput", JSONObject().apply {
-                put("activityEnd", JSONObject())
-            })
+        synchronized(sendLock) {
+            if (!activityOpen.compareAndSet(true, false)) return
+            val msg = JSONObject().apply {
+                put("realtimeInput", JSONObject().apply {
+                    put("activityEnd", JSONObject())
+                })
+            }
+            safeSend(socket, msg.toString())
         }
-        ws.send(msg.toString())
     }
 
     fun sendMicAudioChunk(pcm16k: ByteArray) {
         if (!active.get() || !setupDone.get()) return
-        val ws = socket ?: return
-        if (ws.queueSize() > 65_536L) return
-        val b64 = Base64.encodeToString(pcm16k, Base64.NO_WRAP)
-        val msg = JSONObject().apply {
-            put("realtimeInput", JSONObject().apply {
-                put("audio", JSONObject().apply {
-                    put("mimeType", "audio/pcm;rate=16000")
-                    put("data", b64)
+        synchronized(sendLock) {
+            // In Tap-to-Talk mode, strictly drop audio frames outside an open activityStart..activityEnd window
+            if (currentMicMode == MicMode.TAP_TO_TALK && !activityOpen.get()) return
+            val ws = socket ?: return
+            if (ws.queueSize() > 65_536L) return
+            val b64 = Base64.encodeToString(pcm16k, Base64.NO_WRAP)
+            val msg = JSONObject().apply {
+                put("realtimeInput", JSONObject().apply {
+                    put("audio", JSONObject().apply {
+                        put("mimeType", "audio/pcm;rate=16000")
+                        put("data", b64)
+                    })
                 })
-            })
+            }
+            safeSend(ws, msg.toString())
         }
-        ws.send(msg.toString())
     }
 
     fun sendQuickNudge(text: String) {
@@ -282,35 +309,53 @@ class GeminiLiveAgent {
 
     private fun sendClientText(text: String) {
         if (!active.get() || !setupDone.get()) return
-        val ws = socket ?: return
-        val msg = JSONObject().apply {
-            put("clientContent", JSONObject().apply {
-                put("turns", JSONArray().put(
-                    JSONObject().apply {
-                        put("role", "user")
-                        put("parts", JSONArray().put(JSONObject().put("text", text)))
-                    }
-                ))
-                put("turnComplete", true)
-            })
+        synchronized(sendLock) {
+            val ws = socket ?: return
+            if (currentMicMode == MicMode.TAP_TO_TALK && activityOpen.compareAndSet(true, false)) {
+                val endMsg = JSONObject().apply {
+                    put("realtimeInput", JSONObject().apply {
+                        put("activityEnd", JSONObject())
+                    })
+                }
+                safeSend(ws, endMsg.toString())
+            }
+            val msg = JSONObject().apply {
+                put("clientContent", JSONObject().apply {
+                    put("turns", JSONArray().put(
+                        JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", text)))
+                        }
+                    ))
+                    put("turnComplete", true)
+                })
+            }
+            safeSend(ws, msg.toString())
         }
-        ws.send(msg.toString())
     }
 
     fun disconnect() {
         active.set(false)
         setupDone.set(false)
-        try {
-            socket?.close(1000, "Session ended")
-        } catch (_: Exception) {
+        activityOpen.set(false)
+        synchronized(sendLock) {
+            try {
+                socket?.close(1000, "Session ended")
+            } catch (_: Throwable) {
+            }
+            socket = null
         }
-        socket = null
     }
 
     private fun buildTutorPrompt(plan: BackgroundPlan): String {
         val u = plan.unit
         val l = plan.lesson
         val prog = plan.progress
+
+        val unlearnedLine = if (plan.unlearnedUnitKeywords.isNotEmpty()) {
+            "UNLEARNED TARGET WORDS FOR THIS UNIT (prioritize teaching/practicing these): " +
+                plan.unlearnedUnitKeywords.joinToString(", ")
+        } else ""
 
         val unitWordsLine = if (plan.unitWords.isNotEmpty()) {
             "WORDS PRACTICED IN THIS UNIT SO FAR: " +
@@ -356,6 +401,7 @@ class GeminiLiveAgent {
             "UNIT GRAMMAR FOCUS: ${u.grammarFocus}",
             "CULTURAL TIP: ${u.culturalTip}",
             "LESSON METHOD: ${l.coachApproach}",
+            unlearnedLine.takeIf { it.isNotBlank() },
             retryLine.takeIf { it.isNotBlank() },
             unitWordsLine.takeIf { it.isNotBlank() },
             weakLine.takeIf { it.isNotBlank() },
@@ -364,7 +410,7 @@ class GeminiLiveAgent {
             resumeSection.takeIf { it.isNotBlank() },
             "",
             "CORE TEACHING RULES:",
-            "1. STAY ON THIS UNIT & LESSON: Keep every exercise tightly focused on Unit ${u.number} (${u.title}) and Lesson ${l.stepNumber}/7 (${l.shortTitle}) so the learner truly masters one skill before advancing.",
+            "1. STAY ON THIS UNIT & LESSON: Keep every exercise tightly focused on Unit ${u.number} (${u.title}) and Lesson ${l.stepNumber}/7 (${l.shortTitle}). Focus on UNLEARNED TARGET WORDS and grammar rather than re-teaching words already in KNOWN VOCABULARY.",
             "2. LEARN FIRST, PRACTICE NEXT (EXCEPT MASTERY CHECK): In Lessons 1-6, always explain any brand-new German word or grammar rule plainly in English BEFORE asking the learner to produce it. In Lesson 7 (Unit Mastery Check), test this unit's words and grammar cold without giving upfront hints.",
             "3. CONTROLLED LANGUAGE LEVEL (NO 100% GERMAN DRIFT): Give explanations, tips, and coaching in clear English. Keep German prompts strictly within KNOWN VOCABULARY + THIS UNIT'S VOCABULARY + words just taught—never switch into long unlearned German paragraphs.",
             "4. COMPLETE GERMAN ANSWERS (NO MIXED ENGLISH-GERMAN): Never accept a German answer that mixes in an English word (for example, if the learner says 'ich bin happy', gently tell them 'happy is glücklich' and ask them to say the full German sentence 'Ich bin glücklich').",
@@ -377,7 +423,8 @@ class GeminiLiveAgent {
 class BackgroundProgressAnalyzer {
     private val analyzerModels = listOf(
         "gemini-3.5-flash-lite",
-        "gemini-helium"
+        "gemini-helium",
+        "gemini-3.8-flash"
     )
 
     private val client = OkHttpClient.Builder()
@@ -396,10 +443,6 @@ class BackgroundProgressAnalyzer {
         val activeWords: List<String>
     )
 
-    /**
-     * Returns null on transient API/network failure so the caller retries this transcript slice
-     * on the next turn instead of silently dropping progress.
-     */
     suspend fun analyzeSession(
         apiKey: String,
         unit: CurriculumUnit,
@@ -570,7 +613,7 @@ class BackgroundProgressAnalyzer {
                         activeWords = activeWords
                     )
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
         null
