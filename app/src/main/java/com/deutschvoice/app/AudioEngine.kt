@@ -37,6 +37,7 @@ class LiveDuplexAudioEngine(context: Context) {
     private val aiSpeakingFlag = AtomicBoolean(false)
     private val aiEndedAtMs = AtomicLong(0L)
     private val playbackGen = AtomicLong(0L)
+    private val routeRefreshBusy = AtomicBoolean(false)
 
     private var audioRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
@@ -58,15 +59,30 @@ class LiveDuplexAudioEngine(context: Context) {
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-            if (running.get()) {
-                Thread { if (running.get()) refreshRouteIfNeeded() }.start()
-            }
+            scheduleRouteRefresh()
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-            if (running.get()) {
-                Thread { if (running.get()) refreshRouteIfNeeded() }.start()
+            scheduleRouteRefresh()
+        }
+    }
+
+    private fun scheduleRouteRefresh() {
+        if (!running.get()) return
+        if (!routeRefreshBusy.compareAndSet(false, true)) return
+        Thread {
+            try {
+                Thread.sleep(250)
+                if (running.get()) {
+                    refreshRouteIfNeeded()
+                }
+            } catch (_: Throwable) {
+            } finally {
+                routeRefreshBusy.set(false)
             }
+        }.apply {
+            name = "LiveRouteRefresh"
+            start()
         }
     }
 
@@ -78,265 +94,369 @@ class LiveDuplexAudioEngine(context: Context) {
         onAiLevel: (Float) -> Unit,
         onAiSpeaking: (Boolean) -> Unit
     ): Boolean {
-        stop()
-        onAiLevelCb = onAiLevel
-        onAiSpeakingCb = onAiSpeaking
-        manualCaptureMode.set(manualMode)
-        manualCapturing.set(false)
+        return try {
+            stop()
+            onAiLevelCb = onAiLevel
+            onAiSpeakingCb = onAiSpeaking
+            manualCaptureMode.set(manualMode)
+            manualCapturing.set(false)
 
-        val route = applyBestAudioRoute()
-        activeRoute = route
-        val useA2dpMedia = (route == RouteType.BT_A2DP_SPEAKER)
-        requestAudioFocus(useMedia = useA2dpMedia)
-
-        try {
-            audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
-        } catch (_: Exception) {
-        }
-
-        val inSampleRate = 16000
-        val minInBuf = AudioRecord.getMinBufferSize(
-            inSampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minInBuf <= 0) return false
-
-        val micSource = if (useA2dpMedia) {
-            MediaRecorder.AudioSource.MIC
-        } else {
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
-        }
-
-        val rec = AudioRecord(
-            micSource,
-            inSampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(minInBuf * 2, 6400)
-        )
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec.release()
-            return false
-        }
-
-        if (!useA2dpMedia) {
-            activeInputDevice?.let { inDev ->
-                try {
-                    rec.preferredDevice = inDev
-                } catch (_: Exception) {
-                }
-            }
-            if (AcousticEchoCanceler.isAvailable()) {
-                echoCanceler = AcousticEchoCanceler.create(rec.audioSessionId)?.apply {
-                    enabled = true
-                }
-            }
-        }
-        if (NoiseSuppressor.isAvailable()) {
-            noiseSuppressor = NoiseSuppressor.create(rec.audioSessionId)?.apply {
-                enabled = true
-            }
-        }
-
-        val track = buildAudioTrack(useMedia = useA2dpMedia)
-
-        audioRecord = rec
-        synchronized(trackLock) {
-            audioTrack = track
-            track.play()
-        }
-        playbackQueue.clear()
-        muted.set(false)
-        aiSpeakingFlag.set(false)
-        aiEndedAtMs.set(0L)
-        running.set(true)
-
-        // Thread 1: Stream 40ms 16kHz PCM chunks (Tap-to-Talk gated or Open-Mic noise-gated)
-        recordThread = Thread {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            if (route == RouteType.BT_HEADSET) {
-                try {
-                    Thread.sleep(200)
-                } catch (_: InterruptedException) {
-                }
-            }
-            if (!running.get()) return@Thread
+            val route = applyBestAudioRoute()
+            activeRoute = route
+            val useA2dpMedia = (route == RouteType.BT_A2DP_SPEAKER)
+            requestAudioFocus(useMedia = useA2dpMedia)
 
             try {
-                rec.startRecording()
-            } catch (_: Exception) {
-                return@Thread
+                audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
+            } catch (_: Throwable) {
             }
 
-            val bytesPerChunk = 1280 // 40ms at 16kHz 16-bit mono
-            val buf = ByteArray(bytesPerChunk)
-            val silenceChunk = ByteArray(bytesPerChunk)
+            val inSampleRate = 16000
+            val minInBuf = AudioRecord.getMinBufferSize(
+                inSampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minInBuf <= 0) return false
 
-            var bargeInConfirmFrames = 0
-            var bargeInHoldFrames = 0
-            var listenConfirmFrames = 0
-            var listenHoldFrames = 0
+            val micSource = if (useA2dpMedia) {
+                MediaRecorder.AudioSource.MIC
+            } else {
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            }
 
-            while (running.get()) {
-                val read = rec.read(buf, 0, buf.size)
-                if (read <= 0) continue
+            var rec = try {
+                AudioRecord(
+                    micSource,
+                    inSampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minInBuf * 2, 6400)
+                )
+            } catch (_: Throwable) {
+                null
+            }
 
-                // Mode A: Tap-to-Talk -> send zero audio unless user explicitly tapped Speak
-                if (manualCaptureMode.get()) {
-                    if (manualCapturing.get() && !muted.get()) {
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                try {
+                    rec?.release()
+                } catch (_: Throwable) {
+                }
+                // Safe fallback to plain MIC source if VOICE_COMMUNICATION fails on device HAL
+                rec = try {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        inSampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        maxOf(minInBuf * 2, 6400)
+                    )
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                try {
+                    rec?.release()
+                } catch (_: Throwable) {
+                }
+                return false
+            }
+
+            if (!useA2dpMedia) {
+                activeInputDevice?.let { inDev ->
+                    try {
+                        rec.preferredDevice = inDev
+                    } catch (_: Throwable) {
+                    }
+                }
+                try {
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        echoCanceler = AcousticEchoCanceler.create(rec.audioSessionId)?.apply {
+                            enabled = true
+                        }
+                    }
+                } catch (_: Throwable) {
+                    echoCanceler = null
+                }
+            }
+            try {
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(rec.audioSessionId)?.apply {
+                        enabled = true
+                    }
+                }
+            } catch (_: Throwable) {
+                noiseSuppressor = null
+            }
+
+            val track = buildAudioTrack(useMedia = useA2dpMedia) ?: run {
+                try {
+                    rec.release()
+                } catch (_: Throwable) {
+                }
+                return false
+            }
+
+            audioRecord = rec
+            synchronized(trackLock) {
+                audioTrack = track
+                try {
+                    track.play()
+                } catch (_: Throwable) {
+                }
+            }
+            playbackQueue.clear()
+            muted.set(false)
+            aiSpeakingFlag.set(false)
+            aiEndedAtMs.set(0L)
+            running.set(true)
+
+            // Thread 1: Stream 40ms 16kHz PCM chunks safely
+            recordThread = Thread {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                    if (route == RouteType.BT_HEADSET) {
+                        try {
+                            Thread.sleep(200)
+                        } catch (_: InterruptedException) {
+                        }
+                    }
+                    if (!running.get()) return@Thread
+
+                    try {
+                        rec.startRecording()
+                    } catch (_: Throwable) {
+                        return@Thread
+                    }
+
+                    val bytesPerChunk = 1280 // 40ms at 16kHz 16-bit mono
+                    val buf = ByteArray(bytesPerChunk)
+                    val silenceChunk = ByteArray(bytesPerChunk)
+
+                    var bargeInConfirmFrames = 0
+                    var bargeInHoldFrames = 0
+                    var listenConfirmFrames = 0
+                    var listenHoldFrames = 0
+                    var lastPostedZero = true
+
+                    fun postMicLevel(lvl: Float) {
+                        if (lvl == 0f) {
+                            if (!lastPostedZero) {
+                                lastPostedZero = true
+                                mainHandler.post { onMicLevel(0f) }
+                            }
+                        } else {
+                            lastPostedZero = false
+                            mainHandler.post { onMicLevel(lvl) }
+                        }
+                    }
+
+                    while (running.get()) {
+                        val read = try {
+                            rec.read(buf, 0, buf.size)
+                        } catch (_: Throwable) {
+                            break
+                        }
+                        if (read <= 0) {
+                            if (read < 0) {
+                                try {
+                                    Thread.sleep(30)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                            }
+                            continue
+                        }
+
+                        // Mode A: Tap-to-Talk -> send zero audio unless user explicitly tapped Speak
+                        if (manualCaptureMode.get()) {
+                            if (manualCapturing.get() && !muted.get()) {
+                                val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                                val rawRms = computeRawRms(chunk)
+                                val level = ((rawRms / 4200.0).toFloat()).coerceIn(0f, 1f)
+                                postMicLevel(level)
+                                try {
+                                    onMicPcm16k(chunk)
+                                } catch (_: Throwable) {
+                                }
+                            } else {
+                                postMicLevel(0f)
+                            }
+                            continue
+                        }
+
+                        // Mode B: Open Mic -> noise gate + post-AI echo-tail mute
+                        if (muted.get()) {
+                            bargeInConfirmFrames = 0
+                            bargeInHoldFrames = 0
+                            listenConfirmFrames = 0
+                            listenHoldFrames = 0
+                            postMicLevel(0f)
+                            try {
+                                onMicPcm16k(silenceChunk)
+                            } catch (_: Throwable) {
+                            }
+                            continue
+                        }
+
                         val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
                         val rawRms = computeRawRms(chunk)
                         val level = ((rawRms / 4200.0).toFloat()).coerceIn(0f, 1f)
-                        mainHandler.post { onMicLevel(level) }
-                        onMicPcm16k(chunk)
-                    } else {
-                        mainHandler.post { onMicLevel(0f) }
-                    }
-                    continue
-                }
 
-                // Mode B: Open Mic -> noise gate + post-AI echo-tail mute
-                if (muted.get()) {
-                    bargeInConfirmFrames = 0
-                    bargeInHoldFrames = 0
-                    listenConfirmFrames = 0
-                    listenHoldFrames = 0
-                    mainHandler.post { onMicLevel(0f) }
-                    onMicPcm16k(silenceChunk)
-                    continue
-                }
+                        if (aiSpeakingFlag.get()) {
+                            listenConfirmFrames = 0
+                            listenHoldFrames = 0
+                            val bargeGate = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 1900.0 else 1200.0
+                            if (rawRms >= bargeGate) {
+                                bargeInConfirmFrames++
+                                if (bargeInConfirmFrames >= 2) {
+                                    bargeInHoldFrames = 14
+                                }
+                            } else {
+                                bargeInConfirmFrames = 0
+                            }
 
-                val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
-                val rawRms = computeRawRms(chunk)
-                val level = ((rawRms / 4200.0).toFloat()).coerceIn(0f, 1f)
+                            if (bargeInHoldFrames > 0) {
+                                bargeInHoldFrames--
+                                postMicLevel(level)
+                                try {
+                                    onMicPcm16k(chunk)
+                                } catch (_: Throwable) {
+                                }
+                            } else {
+                                postMicLevel(0f)
+                                try {
+                                    onMicPcm16k(silenceChunk)
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        } else {
+                            bargeInConfirmFrames = 0
+                            bargeInHoldFrames = 0
 
-                if (aiSpeakingFlag.get()) {
-                    listenConfirmFrames = 0
-                    listenHoldFrames = 0
-                    val bargeGate = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 1900.0 else 1200.0
-                    if (rawRms >= bargeGate) {
-                        bargeInConfirmFrames++
-                        if (bargeInConfirmFrames >= 2) {
-                            bargeInHoldFrames = 14
-                        }
-                    } else {
-                        bargeInConfirmFrames = 0
-                    }
+                            val endedAt = aiEndedAtMs.get()
+                            val tailMs = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 600L else 420L
+                            val inEchoTail = endedAt > 0L && (System.currentTimeMillis() - endedAt) < tailMs
 
-                    if (bargeInHoldFrames > 0) {
-                        bargeInHoldFrames--
-                        mainHandler.post { onMicLevel(level) }
-                        onMicPcm16k(chunk)
-                    } else {
-                        mainHandler.post { onMicLevel(0f) }
-                        onMicPcm16k(silenceChunk)
-                    }
-                } else {
-                    bargeInConfirmFrames = 0
-                    bargeInHoldFrames = 0
+                            if (inEchoTail) {
+                                listenConfirmFrames = 0
+                                listenHoldFrames = 0
+                                postMicLevel(0f)
+                                try {
+                                    onMicPcm16k(silenceChunk)
+                                } catch (_: Throwable) {
+                                }
+                                continue
+                            }
 
-                    val endedAt = aiEndedAtMs.get()
-                    val tailMs = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 600L else 420L
-                    val inEchoTail = endedAt > 0L && (System.currentTimeMillis() - endedAt) < tailMs
+                            val listenGate = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 440.0 else 280.0
+                            if (rawRms >= listenGate) {
+                                listenConfirmFrames++
+                                if (listenConfirmFrames >= 2) {
+                                    listenHoldFrames = 18
+                                }
+                            } else {
+                                listenConfirmFrames = 0
+                            }
 
-                    if (inEchoTail) {
-                        listenConfirmFrames = 0
-                        listenHoldFrames = 0
-                        mainHandler.post { onMicLevel(0f) }
-                        onMicPcm16k(silenceChunk)
-                        continue
-                    }
-
-                    val listenGate = if (activeRoute == RouteType.BT_A2DP_SPEAKER) 440.0 else 280.0
-                    if (rawRms >= listenGate) {
-                        listenConfirmFrames++
-                        if (listenConfirmFrames >= 2) {
-                            listenHoldFrames = 18
-                        }
-                    } else {
-                        listenConfirmFrames = 0
-                    }
-
-                    if (listenHoldFrames > 0) {
-                        listenHoldFrames--
-                        mainHandler.post { onMicLevel(level) }
-                        onMicPcm16k(chunk)
-                    } else {
-                        mainHandler.post { onMicLevel(0f) }
-                        onMicPcm16k(silenceChunk)
-                    }
-                }
-            }
-            mainHandler.post { onMicLevel(0f) }
-        }.apply {
-            name = "LiveMicThread"
-            start()
-        }
-
-        // Thread 2: Stream 24kHz PCM native voice from Gemini Live API
-        playThread = Thread {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            var speakingNow = false
-            while (running.get()) {
-                val item = try {
-                    playbackQueue.poll(420, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    break
-                }
-
-                if (item == null) {
-                    if (speakingNow) {
-                        speakingNow = false
-                        aiSpeakingFlag.set(false)
-                        aiEndedAtMs.set(System.currentTimeMillis())
-                        mainHandler.post {
-                            onAiLevelCb?.invoke(0f)
-                            onAiSpeakingCb?.invoke(false)
-                        }
-                    }
-                    continue
-                }
-
-                val (gen, pcm) = item
-                if (gen != playbackGen.get()) continue
-
-                if (!speakingNow) {
-                    speakingNow = true
-                    aiSpeakingFlag.set(true)
-                    aiEndedAtMs.set(0L)
-                    mainHandler.post { onAiSpeakingCb?.invoke(true) }
-                }
-
-                val level = ((computeRawRms(pcm) / 5800.0).toFloat()).coerceIn(0f, 1f)
-                mainHandler.post { onAiLevelCb?.invoke(level) }
-
-                var offset = 0
-                val sliceSize = 1920 // 40ms at 24kHz 16-bit mono
-                while (offset < pcm.size && running.get() && gen == playbackGen.get()) {
-                    val count = minOf(sliceSize, pcm.size - offset)
-                    synchronized(trackLock) {
-                        if (running.get() && gen == playbackGen.get()) {
-                            try {
-                                audioTrack?.write(pcm, offset, count, AudioTrack.WRITE_BLOCKING)
-                            } catch (_: Exception) {
+                            if (listenHoldFrames > 0) {
+                                listenHoldFrames--
+                                postMicLevel(level)
+                                try {
+                                    onMicPcm16k(chunk)
+                                } catch (_: Throwable) {
+                                }
+                            } else {
+                                postMicLevel(0f)
+                                try {
+                                    onMicPcm16k(silenceChunk)
+                                } catch (_: Throwable) {
+                                }
                             }
                         }
                     }
-                    offset += count
+                } catch (_: Throwable) {
+                } finally {
+                    mainHandler.post { onMicLevel(0f) }
                 }
+            }.apply {
+                name = "LiveMicThread"
+                start()
             }
-            aiSpeakingFlag.set(false)
-            mainHandler.post {
-                onAiLevelCb?.invoke(0f)
-                onAiSpeakingCb?.invoke(false)
-            }
-        }.apply {
-            name = "LivePlayThread"
-            start()
-        }
 
-        return true
+            // Thread 2: Stream 24kHz PCM native voice from Gemini Live API safely
+            playThread = Thread {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                    var speakingNow = false
+                    while (running.get()) {
+                        val item = try {
+                            playbackQueue.poll(420, TimeUnit.MILLISECONDS)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+
+                        if (item == null) {
+                            if (speakingNow) {
+                                speakingNow = false
+                                aiSpeakingFlag.set(false)
+                                aiEndedAtMs.set(System.currentTimeMillis())
+                                mainHandler.post {
+                                    onAiLevelCb?.invoke(0f)
+                                    onAiSpeakingCb?.invoke(false)
+                                }
+                            }
+                            continue
+                        }
+
+                        val (gen, pcm) = item
+                        if (gen != playbackGen.get()) continue
+
+                        if (!speakingNow) {
+                            speakingNow = true
+                            aiSpeakingFlag.set(true)
+                            aiEndedAtMs.set(0L)
+                            mainHandler.post { onAiSpeakingCb?.invoke(true) }
+                        }
+
+                        val level = ((computeRawRms(pcm) / 5800.0).toFloat()).coerceIn(0f, 1f)
+                        mainHandler.post { onAiLevelCb?.invoke(level) }
+
+                        var offset = 0
+                        val sliceSize = 1920 // 40ms at 24kHz 16-bit mono
+                        while (offset < pcm.size && running.get() && gen == playbackGen.get()) {
+                            val count = minOf(sliceSize, pcm.size - offset)
+                            synchronized(trackLock) {
+                                if (running.get() && gen == playbackGen.get()) {
+                                    try {
+                                        audioTrack?.write(pcm, offset, count, AudioTrack.WRITE_BLOCKING)
+                                    } catch (_: Throwable) {
+                                    }
+                                }
+                            }
+                            offset += count
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    aiSpeakingFlag.set(false)
+                    mainHandler.post {
+                        onAiLevelCb?.invoke(0f)
+                        onAiSpeakingCb?.invoke(false)
+                    }
+                }
+            }.apply {
+                name = "LivePlayThread"
+                start()
+            }
+
+            true
+        } catch (_: Throwable) {
+            stop()
+            false
+        }
     }
 
     fun setManualCapturing(capturing: Boolean) {
@@ -347,71 +467,88 @@ class LiveDuplexAudioEngine(context: Context) {
         muted.set(isMuted)
     }
 
-    private fun buildAudioTrack(useMedia: Boolean): AudioTrack {
-        val outSampleRate = 24000
-        val minOutBuf = AudioTrack.getMinBufferSize(
-            outSampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        val attrs = if (useMedia) {
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
-        } else {
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build()
-        }
-
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(attrs)
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(outSampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
+    private fun buildAudioTrack(useMedia: Boolean): AudioTrack? {
+        return try {
+            val outSampleRate = 24000
+            val minOutBuf = AudioTrack.getMinBufferSize(
+                outSampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
             )
-            .setBufferSizeInBytes(maxOf(minOutBuf * 4, 24000))
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+            val safeBufSize = if (minOutBuf > 0) maxOf(minOutBuf * 4, 24000) else 24000
 
-        activeOutputDevice?.let { dev ->
-            try {
-                track.preferredDevice = dev
-            } catch (_: Exception) {
+            val attrs = if (useMedia) {
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            } else {
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
             }
+
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(outSampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(safeBufSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                track.release()
+                return null
+            }
+
+            activeOutputDevice?.let { dev ->
+                try {
+                    track.preferredDevice = dev
+                } catch (_: Throwable) {
+                }
+            }
+            track
+        } catch (_: Throwable) {
+            null
         }
-        return track
     }
 
     private fun refreshRouteIfNeeded() {
-        val prevRoute = activeRoute
-        val prevOutId = activeOutputDevice?.id
-        val nextRoute = applyBestAudioRoute()
-        activeRoute = nextRoute
+        try {
+            val prevRoute = activeRoute
+            val prevOutId = activeOutputDevice?.id
+            val nextRoute = applyBestAudioRoute()
+            activeRoute = nextRoute
 
-        val changed = prevRoute != nextRoute || prevOutId != activeOutputDevice?.id
-        if (changed) {
-            val useMedia = (nextRoute == RouteType.BT_A2DP_SPEAKER)
-            requestAudioFocus(useMedia = useMedia)
-            synchronized(trackLock) {
-                try {
-                    audioTrack?.stop()
-                    audioTrack?.release()
-                } catch (_: Exception) {
-                }
-                if (running.get()) {
-                    val fresh = buildAudioTrack(useMedia = useMedia)
-                    audioTrack = fresh
-                    fresh.play()
-                } else {
-                    audioTrack = null
+            val changed = prevRoute != nextRoute || prevOutId != activeOutputDevice?.id
+            if (changed) {
+                val useMedia = (nextRoute == RouteType.BT_A2DP_SPEAKER)
+                requestAudioFocus(useMedia = useMedia)
+                synchronized(trackLock) {
+                    try {
+                        audioTrack?.stop()
+                        audioTrack?.release()
+                    } catch (_: Throwable) {
+                    }
+                    if (running.get()) {
+                        val fresh = buildAudioTrack(useMedia = useMedia)
+                        audioTrack = fresh
+                        try {
+                            fresh?.play()
+                        } catch (_: Throwable) {
+                        }
+                    } else {
+                        audioTrack = null
+                    }
                 }
             }
+        } catch (_: Throwable) {
         }
     }
 
@@ -419,12 +556,12 @@ class LiveDuplexAudioEngine(context: Context) {
     private fun applyBestAudioRoute(): RouteType {
         val outputs = try {
             audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             emptyArray()
         }
         val inputs = try {
             audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             emptyArray()
         }
 
@@ -505,7 +642,7 @@ class LiveDuplexAudioEngine(context: Context) {
                 }
                 activeInputDevice = null
                 return RouteType.PHONE_SPEAKER
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
 
@@ -552,7 +689,7 @@ class LiveDuplexAudioEngine(context: Context) {
                     RouteType.PHONE_SPEAKER
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             activeOutputDevice = null
             activeInputDevice = null
             RouteType.PHONE_SPEAKER
@@ -578,7 +715,7 @@ class LiveDuplexAudioEngine(context: Context) {
                 .build()
             focusRequest = req
             audioManager.requestAudioFocus(req)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -599,7 +736,7 @@ class LiveDuplexAudioEngine(context: Context) {
                 if (running.get()) {
                     audioTrack?.play()
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
         mainHandler.post {
@@ -619,12 +756,12 @@ class LiveDuplexAudioEngine(context: Context) {
 
         try {
             audioManager.unregisterAudioDeviceCallback(deviceCallback)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
 
         try {
             audioRecord?.stop()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         try {
             recordThread?.join(500)
@@ -640,18 +777,18 @@ class LiveDuplexAudioEngine(context: Context) {
 
         try {
             echoCanceler?.release()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         echoCanceler = null
         try {
             noiseSuppressor?.release()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         noiseSuppressor = null
 
         try {
             audioRecord?.release()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         audioRecord = null
 
@@ -659,7 +796,7 @@ class LiveDuplexAudioEngine(context: Context) {
             try {
                 audioTrack?.stop()
                 audioTrack?.release()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
             audioTrack = null
         }
@@ -673,13 +810,13 @@ class LiveDuplexAudioEngine(context: Context) {
                 audioManager.isSpeakerphoneOn = false
             }
             audioManager.mode = AudioManager.MODE_NORMAL
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
 
         try {
             focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
             focusRequest = null
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         activeOutputDevice = null
         activeInputDevice = null
