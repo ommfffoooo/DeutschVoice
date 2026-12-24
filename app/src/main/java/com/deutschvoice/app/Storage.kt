@@ -5,6 +5,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.pow
 
+data class KnowledgeSyncResult(
+    val updatedWords: List<VocabWord>,
+    val updatedProgressMap: Map<String, UnitProgress>,
+    val newlyCreditedUnits: Int,
+    val newlyCreditedLessons: Int
+)
+
 data class MasteryUpdateOutcome(
     val updatedWords: List<VocabWord>,
     val updatedProgressMap: Map<String, UnitProgress>,
@@ -19,13 +26,18 @@ class AppStorage(context: Context) {
     private val legacyV2 = context.getSharedPreferences("deutsch_voice_v2_prefs", Context.MODE_PRIVATE)
     private val legacyV1 = context.getSharedPreferences("deutsch_live_b1_prefs", Context.MODE_PRIVATE)
 
+    init {
+        // Sync any already-saved known words into unit/lesson knowledge automatically on launch
+        syncUnitProgressFromKnownWords()
+    }
+
     fun getApiKey(): String =
         prefs.getString("api_key", null)?.takeIf { it.isNotBlank() }
             ?: legacyV2.getString("api_key", null)?.takeIf { it.isNotBlank() }
             ?: legacyV1.getString("api_key", "") ?: ""
 
     fun saveApiKey(key: String) {
-        prefs.edit().putString("api_key", key.trim()).commit()
+        prefs.edit().putString("api_key", key.trim()).apply()
     }
 
     fun getMicMode(): MicMode {
@@ -36,14 +48,24 @@ class AppStorage(context: Context) {
     }
 
     fun saveMicMode(mode: MicMode) {
-        prefs.edit().putString("mic_mode", mode.name).commit()
+        prefs.edit().putString("mic_mode", mode.name).apply()
+    }
+
+    fun getLastCrash(): String = prefs.getString("last_crash_msg", "") ?: ""
+
+    fun saveLastCrash(message: String) {
+        prefs.edit().putString("last_crash_msg", message.take(280)).commit()
+    }
+
+    fun clearLastCrash() {
+        prefs.edit().remove("last_crash_msg").apply()
     }
 
     fun getTotalSpeakingSeconds(): Int = prefs.getInt("total_speaking_sec", 0)
 
     fun addSpeakingSeconds(deltaSec: Int): Int {
         val next = getTotalSpeakingSeconds() + deltaSec.coerceAtLeast(0)
-        prefs.edit().putInt("total_speaking_sec", next).commit()
+        prefs.edit().putInt("total_speaking_sec", next).apply()
         return next
     }
 
@@ -77,7 +99,7 @@ class AppStorage(context: Context) {
         }
     }
 
-    private fun saveUnitProgressMap(map: Map<String, UnitProgress>) {
+    private fun saveUnitProgressMap(map: Map<String, UnitProgress>, syncDisk: Boolean = false) {
         val root = JSONObject()
         map.forEach { (unitId, p) ->
             val resArr = JSONArray()
@@ -92,26 +114,20 @@ class AppStorage(context: Context) {
                 }
             )
         }
-        prefs.edit().putString("unit_progress_map", root.toString()).commit()
+        val editor = prefs.edit().putString("unit_progress_map", root.toString())
+        if (syncDisk) editor.commit() else editor.apply()
     }
 
-    /**
-     * Records each spoken turn synchronously to disk so force-closing mid-lesson
-     * keeps exact turn count without prematurely bypassing the mastery gate.
-     */
     fun recordSpokenTurn(unitId: String): Map<String, UnitProgress> {
         val map = loadUnitProgressMap().toMutableMap()
         val cur = map[unitId] ?: UnitProgress(unitId = unitId)
         if (!cur.isUnitMastered) {
             map[unitId] = cur.copy(currentLessonTurns = cur.currentLessonTurns + 1)
-            saveUnitProgressMap(map)
+            saveUnitProgressMap(map, syncDisk = false)
         }
         return map
     }
 
-    /**
-     * Manual override inside Progress Sheet if the learner already knows a unit's skill.
-     */
     fun skipUnitNow(unitId: String): Map<String, UnitProgress> {
         val map = loadUnitProgressMap().toMutableMap()
         map[unitId] = UnitProgress(
@@ -121,7 +137,7 @@ class AppStorage(context: Context) {
             recentTurnResults = emptyList(),
             needsRetryReason = ""
         )
-        saveUnitProgressMap(map)
+        saveUnitProgressMap(map, syncDisk = false)
         clearCheckpoint()
         return map
     }
@@ -155,7 +171,7 @@ class AppStorage(context: Context) {
         }
     }
 
-    private fun saveVocabWords(list: List<VocabWord>) {
+    private fun saveVocabWords(list: List<VocabWord>, syncDisk: Boolean = false) {
         val arr = JSONArray()
         list.take(1200).forEach { w ->
             arr.put(
@@ -171,10 +187,110 @@ class AppStorage(context: Context) {
                 }
             )
         }
-        prefs.edit().putString("vocab_words", arr.toString()).commit()
+        val editor = prefs.edit().putString("vocab_words", arr.toString())
+        if (syncDisk) editor.commit() else editor.apply()
     }
 
-    fun importKnownWords(rawText: String): Pair<List<VocabWord>, Int> {
+    /**
+     * Evaluates the learner's known words against all 60 units so adding known words
+     * immediately increases course knowledge, tags unit vocabulary, and places the learner
+     * at the right unit and lesson.
+     */
+    fun syncUnitProgressFromKnownWords(syncDisk: Boolean = false): KnowledgeSyncResult {
+        val now = System.currentTimeMillis()
+        val words = loadVocabWords().toMutableList()
+        val progressMap = loadUnitProgressMap().toMutableMap()
+        if (words.isEmpty()) {
+            return KnowledgeSyncResult(words, progressMap, 0, 0)
+        }
+
+        // 1. Tag untagged known words with their matching curriculum unitId
+        val kwToUnit = HashMap<String, String>()
+        for (u in BackgroundCurriculum.units) {
+            for (kw in u.keywords) {
+                val norm = BackgroundCurriculum.normalizeRaw(kw)
+                if (norm.isNotEmpty() && !kwToUnit.containsKey(norm)) {
+                    kwToUnit[norm] = u.id
+                }
+            }
+        }
+        var wordsChanged = false
+        val articles = setOf("der", "die", "das", "ein", "eine")
+        for (i in words.indices) {
+            val w = words[i]
+            if (w.unitId.isNotBlank()) continue
+            val clean = BackgroundCurriculum.normalizeRaw(w.german)
+            val parts = clean.split(" ").filter { it.isNotEmpty() }
+            val stripped = if (parts.size == 2 && parts[0] in articles && parts[1] != "ist") parts[1] else clean
+            val matchedUnitId = kwToUnit[clean] ?: kwToUnit[stripped]
+            if (matchedUnitId != null) {
+                words[i] = w.copy(unitId = matchedUnitId)
+                wordsChanged = true
+            }
+        }
+        val finalWords = if (wordsChanged) {
+            sortWords(words, now).also { saveVocabWords(it, syncDisk) }
+        } else {
+            words
+        }
+
+        // 2. Credit unit/lesson progress based on known-word coverage
+        val knownLookup = BackgroundCurriculum.buildKnownLookupSet(finalWords)
+        var newlyCreditedUnits = 0
+        var newlyCreditedLessons = 0
+        var progressChanged = false
+
+        for (unit in BackgroundCurriculum.units) {
+            if (unit.keywords.isEmpty()) continue // Capstones always require live practice
+            val (matched, total) = BackgroundCurriculum.keywordCoverage(unit, knownLookup)
+            if (total <= 0 || matched <= 0) continue
+
+            val ratio = matched.toDouble() / total.toDouble()
+            val targetCompleted = when {
+                ratio >= 0.80 -> LessonType.entries.size // Mastered unit (7/7)
+                ratio >= 0.50 -> 2 // Skip Vocab & Intro Grammar -> start at Mixed Practice (L3/7)
+                ratio >= 0.25 -> 1 // Skip Vocab -> start at Grammar & Patterns (L2/7)
+                else -> 0
+            }
+
+            val cur = progressMap[unit.id] ?: UnitProgress(unitId = unit.id)
+            if (targetCompleted > cur.completedLessons) {
+                newlyCreditedLessons += (targetCompleted - cur.completedLessons)
+                if (!cur.isUnitMastered && targetCompleted >= LessonType.entries.size) {
+                    newlyCreditedUnits++
+                }
+                progressMap[unit.id] = UnitProgress(
+                    unitId = unit.id,
+                    completedLessons = targetCompleted,
+                    currentLessonTurns = 0,
+                    recentTurnResults = emptyList(),
+                    needsRetryReason = ""
+                )
+                progressChanged = true
+            }
+        }
+
+        if (progressChanged) {
+            saveUnitProgressMap(progressMap, syncDisk)
+            // Clear stale checkpoint if its unit/lesson has now been credited past
+            val cp = loadCheckpoint()
+            if (cp != null) {
+                val p = progressMap[cp.unitId]
+                if (p != null && (p.isUnitMastered || p.currentLesson.stepNumber > cp.lessonStep)) {
+                    clearCheckpoint()
+                }
+            }
+        }
+
+        return KnowledgeSyncResult(
+            updatedWords = finalWords,
+            updatedProgressMap = progressMap,
+            newlyCreditedUnits = newlyCreditedUnits,
+            newlyCreditedLessons = newlyCreditedLessons
+        )
+    }
+
+    fun importKnownWords(rawText: String): Pair<KnowledgeSyncResult, Int> {
         val now = System.currentTimeMillis()
         val list = loadVocabWords().toMutableList()
         var importedCount = 0
@@ -241,8 +357,9 @@ class AppStorage(context: Context) {
         }
 
         val sorted = sortWords(list, now)
-        saveVocabWords(sorted)
-        return sorted to importedCount
+        saveVocabWords(sorted, syncDisk = false)
+        val syncResult = syncUnitProgressFromKnownWords(syncDisk = false)
+        return syncResult to importedCount
     }
 
     fun exportKnownWordsText(): String =
@@ -250,7 +367,7 @@ class AppStorage(context: Context) {
             if (w.english.isNotBlank()) "${w.german} — ${w.english}" else w.german
         }
 
-    fun markWordKnown(german: String): List<VocabWord> {
+    fun markWordKnown(german: String): KnowledgeSyncResult {
         val now = System.currentTimeMillis()
         val updated = loadVocabWords().map { w ->
             if (w.german.equals(german, ignoreCase = true)) {
@@ -265,21 +382,16 @@ class AppStorage(context: Context) {
             }
         }
         val sorted = sortWords(updated, now)
-        saveVocabWords(sorted)
-        return sorted
+        saveVocabWords(sorted, syncDisk = false)
+        return syncUnitProgressFromKnownWords(syncDisk = false)
     }
 
     fun removeWord(german: String): List<VocabWord> {
         val updated = loadVocabWords().filterNot { it.german.equals(german, ignoreCase = true) }
-        saveVocabWords(updated)
+        saveVocabWords(updated, syncDisk = false)
         return updated
     }
 
-    /**
-     * Applies HLR word updates AND checks mastery-gated lesson/unit unlocking.
-     * Uses a sliding window of the last `lesson.targetTurns` evaluated turns so a learner
-     * who struggles early can recover cleanly once they master the material.
-     */
     fun applyMasteryAnalysis(
         unit: CurriculumUnit,
         lesson: LessonType,
@@ -291,7 +403,6 @@ class AppStorage(context: Context) {
         val now = System.currentTimeMillis()
         val words = loadVocabWords().toMutableList()
 
-        // 1. Update HLR memory half-lives for every practiced word
         for (u in wordUpdates) {
             val cleanDe = u.german.trim()
             if (cleanDe.isEmpty()) continue
@@ -352,9 +463,8 @@ class AppStorage(context: Context) {
         }
 
         val sortedWords = sortWords(words, now)
-        saveVocabWords(sortedWords)
+        saveVocabWords(sortedWords, syncDisk = true)
 
-        // 2. Evaluate Mastery Gate for the active lesson
         val progressMap = loadUnitProgressMap().toMutableMap()
         val cur = progressMap[unit.id] ?: UnitProgress(unitId = unit.id)
         if (cur.isUnitMastered || cur.currentLesson != lesson) {
@@ -391,7 +501,7 @@ class AppStorage(context: Context) {
                 recentTurnResults = emptyList(),
                 needsRetryReason = ""
             )
-            saveUnitProgressMap(progressMap)
+            saveUnitProgressMap(progressMap, syncDisk = true)
             clearCheckpoint()
 
             val banner = if (unitMastered) {
@@ -419,7 +529,7 @@ class AppStorage(context: Context) {
                 ""
             }
             progressMap[unit.id] = updatedProgress.copy(needsRetryReason = retryNote)
-            saveUnitProgressMap(progressMap)
+            saveUnitProgressMap(progressMap, syncDisk = true)
 
             MasteryUpdateOutcome(
                 updatedWords = sortedWords,
@@ -480,7 +590,7 @@ class AppStorage(context: Context) {
         }
     }
 
-    fun saveCheckpoint(checkpoint: SessionCheckpoint) {
+    fun saveCheckpoint(checkpoint: SessionCheckpoint, syncDisk: Boolean = false) {
         val exArr = JSONArray()
         checkpoint.recentExchanges.takeLast(6).forEach { line ->
             exArr.put(
@@ -504,11 +614,12 @@ class AppStorage(context: Context) {
             put("recentExchanges", exArr)
             put("updatedAtMs", checkpoint.updatedAtMs)
         }
-        prefs.edit().putString("session_checkpoint", obj.toString()).commit()
+        val editor = prefs.edit().putString("session_checkpoint", obj.toString())
+        if (syncDisk) editor.commit() else editor.apply()
     }
 
     fun clearCheckpoint() {
-        prefs.edit().remove("session_checkpoint").commit()
+        prefs.edit().remove("session_checkpoint").apply()
     }
 
     fun resetProgress() {
@@ -517,6 +628,6 @@ class AppStorage(context: Context) {
             .remove("vocab_words")
             .remove("total_speaking_sec")
             .remove("session_checkpoint")
-            .commit()
+            .apply()
     }
 }
