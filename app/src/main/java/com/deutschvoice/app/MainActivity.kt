@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -87,6 +88,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -104,7 +106,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var audioEngine: LiveDuplexAudioEngine
     private val liveAgent = GeminiLiveAgent()
     private val analyzer = BackgroundProgressAnalyzer()
-    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistErrorHandler = CoroutineExceptionHandler { _, _ -> }
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + persistErrorHandler)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -114,6 +117,15 @@ class MainActivity : ComponentActivity() {
         )
         storage = AppStorage(this)
         audioEngine = LiveDuplexAudioEngine(this)
+
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                storage.saveLastCrash("${throwable.javaClass.simpleName}: ${throwable.message ?: "Unknown error"}")
+            } catch (_: Throwable) {
+            }
+            previousHandler?.uncaughtException(thread, throwable)
+        }
 
         setContent {
             MaterialTheme(
@@ -168,7 +180,7 @@ private fun loadTutorAvatar(context: Context): ImageBitmap? {
         }
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         BitmapFactory.decodeResource(context.resources, resId, opts)?.asImageBitmap()
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
         null
     }
 }
@@ -217,13 +229,20 @@ fun DeutschLiveVoiceScreen(
     var activeModelLabel by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf("Tap to start") }
     var masteryNotice by remember { mutableStateOf("") }
-    var errorBanner by remember { mutableStateOf("") }
+    var errorBanner by remember {
+        mutableStateOf(
+            storage.getLastCrash().also {
+                if (it.isNotBlank()) storage.clearLastCrash()
+            }
+        )
+    }
 
     var liveCaption by remember { mutableStateOf("") }
     var liveUserCaption by remember { mutableStateOf("") }
     var sessionSeconds by remember { mutableIntStateOf(0) }
     var spokenTurns by remember { mutableIntStateOf(0) }
     var lastAnalyzedIndex by remember { mutableIntStateOf(0) }
+    var autoReconnectCount by remember { mutableIntStateOf(0) }
 
     val sessionTranscript = remember { mutableStateListOf<TranscriptLine>() }
     val aiBuffer = remember { StringBuilder() }
@@ -233,6 +252,16 @@ fun DeutschLiveVoiceScreen(
     val nudgedThisTurn = remember { AtomicBoolean(false) }
     val lastUserActivityMs = remember { AtomicLong(0L) }
     val lastRealMicSpeechMs = remember { AtomicLong(0L) }
+
+    // Keep screen awake during active voice sessions so Android doesn't cut off mic/WebSocket
+    LaunchedEffect(orbState) {
+        val win = (context as? ComponentActivity)?.window
+        if (orbState != VoiceOrbState.IDLE) {
+            win?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     LaunchedEffect(unitProgressMap, vocabWords, checkpoint, orbState) {
         if (orbState == VoiceOrbState.IDLE) {
@@ -275,7 +304,8 @@ fun DeutschLiveVoiceScreen(
     }
 
     fun saveImmediateRawCheckpoint() {
-        if (sessionTranscript.isEmpty()) return
+        val snapshot = sessionTranscript.toList()
+        if (snapshot.isEmpty()) return
         val existing = storage.loadCheckpoint()?.takeIf {
             it.unitId == activePlan.unit.id && it.lessonStep == activePlan.lesson.stepNumber
         }
@@ -285,10 +315,10 @@ fun DeutschLiveVoiceScreen(
             lessonStep = activePlan.lesson.stepNumber,
             lastSummary = existing?.lastSummary.orEmpty(),
             activeWords = activePoolWords.ifEmpty { existing?.activeWords.orEmpty() },
-            recentExchanges = sessionTranscript.takeLast(6),
+            recentExchanges = snapshot.takeLast(6),
             updatedAtMs = System.currentTimeMillis()
         )
-        storage.saveCheckpoint(cp)
+        storage.saveCheckpoint(cp, syncDisk = false)
         checkpoint = cp
     }
 
@@ -316,14 +346,15 @@ fun DeutschLiveVoiceScreen(
     }
 
     fun runBackgroundAnalysis(isFinal: Boolean) {
-        val sliceStart = lastAnalyzedIndex
-        val sliceEnd = sessionTranscript.size
+        val snapshot = sessionTranscript.toList()
+        val sliceStart = lastAnalyzedIndex.coerceIn(0, snapshot.size)
+        val sliceEnd = snapshot.size
         if (apiKey.isBlank() || sliceEnd - sliceStart < 2) return
-        val newSlice = sessionTranscript.subList(sliceStart, sliceEnd).toList()
+        val newSlice = snapshot.subList(sliceStart, sliceEnd)
 
         val snapshotUnit = activePlan.unit
         val snapshotLesson = activePlan.lesson
-        val snapshotRecent = sessionTranscript.takeLast(6)
+        val snapshotRecent = snapshot.takeLast(6)
         val liveWords = vocabWords
         val currentUnitWords = liveWords.filter { it.unitId == snapshotUnit.id }.take(20)
         val currentWeak = liveWords.filter { it.isWeak || it.isDue() }.take(10)
@@ -332,79 +363,86 @@ fun DeutschLiveVoiceScreen(
             it.unitId == snapshotUnit.id && it.lessonStep == snapshotLesson.stepNumber
         }?.lastSummary.orEmpty()
 
-        // Reserve this slice optimistically; restore on failure so nothing is dropped
         lastAnalyzedIndex = sliceEnd
 
         persistScope.launch {
-            val analysis = analyzer.analyzeSession(
-                apiKey = apiKey,
-                unit = snapshotUnit,
-                lesson = snapshotLesson,
-                transcript = newSlice,
-                unitWords = currentUnitWords,
-                weakWords = currentWeak,
-                knownWords = currentKnown,
-                previousSummary = prevSummary
-            )
-            if (analysis == null) {
+            try {
+                val analysis = analyzer.analyzeSession(
+                    apiKey = apiKey,
+                    unit = snapshotUnit,
+                    lesson = snapshotLesson,
+                    transcript = newSlice,
+                    unitWords = currentUnitWords,
+                    weakWords = currentWeak,
+                    knownWords = currentKnown,
+                    previousSummary = prevSummary
+                )
+                if (analysis == null) {
+                    withContext(Dispatchers.Main) {
+                        if (lastAnalyzedIndex == sliceEnd) {
+                            lastAnalyzedIndex = sliceStart
+                        }
+                    }
+                    return@launch
+                }
+
+                val outcome = storage.applyMasteryAnalysis(
+                    unit = snapshotUnit,
+                    lesson = snapshotLesson,
+                    wordUpdates = analysis.wordUpdates,
+                    turnResults = analysis.turnResults,
+                    weakPoints = analysis.weakPoints,
+                    readyToPassMastery = analysis.readyToPassMastery
+                )
+
+                val updatedCp = if (outcome.lessonJustUnlocked) {
+                    null
+                } else {
+                    SessionCheckpoint(
+                        unitId = snapshotUnit.id,
+                        lessonStep = snapshotLesson.stepNumber,
+                        lastSummary = analysis.resumeSummary.ifBlank { prevSummary },
+                        activeWords = analysis.activeWords,
+                        recentExchanges = snapshotRecent,
+                        updatedAtMs = System.currentTimeMillis()
+                    ).also { storage.saveCheckpoint(it, syncDisk = true) }
+                }
+
+                withContext(Dispatchers.Main) {
+                    vocabWords = outcome.updatedWords
+                    unitProgressMap = outcome.updatedProgressMap
+                    checkpoint = updatedCp
+
+                    if (outcome.statusBanner.isNotBlank()) {
+                        masteryNotice = outcome.statusBanner
+                    }
+
+                    val refreshedPlan = BackgroundCurriculum.pickNextPlan(
+                        progressMap = outcome.updatedProgressMap,
+                        allWords = outcome.updatedWords,
+                        checkpoint = updatedCp
+                    )
+
+                    if (outcome.lessonJustUnlocked) {
+                        activePlan = refreshedPlan
+                        if (!isFinal && orbState != VoiceOrbState.IDLE && orbState != VoiceOrbState.CONNECTING) {
+                            sessionTranscript.clear()
+                            lastAnalyzedIndex = 0
+                            liveAgent.notifyLessonTransition(refreshedPlan, outcome.unitJustMastered)
+                        }
+                    } else if (isFinal && orbState == VoiceOrbState.IDLE) {
+                        activePlan = refreshedPlan
+                    } else {
+                        activePlan = activePlan.copy(
+                            progress = outcome.updatedProgressMap[snapshotUnit.id] ?: activePlan.progress
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
                 withContext(Dispatchers.Main) {
                     if (lastAnalyzedIndex == sliceEnd) {
                         lastAnalyzedIndex = sliceStart
                     }
-                }
-                return@launch
-            }
-
-            val outcome = storage.applyMasteryAnalysis(
-                unit = snapshotUnit,
-                lesson = snapshotLesson,
-                wordUpdates = analysis.wordUpdates,
-                turnResults = analysis.turnResults,
-                weakPoints = analysis.weakPoints,
-                readyToPassMastery = analysis.readyToPassMastery
-            )
-
-            val updatedCp = if (outcome.lessonJustUnlocked) {
-                null
-            } else {
-                SessionCheckpoint(
-                    unitId = snapshotUnit.id,
-                    lessonStep = snapshotLesson.stepNumber,
-                    lastSummary = analysis.resumeSummary.ifBlank { prevSummary },
-                    activeWords = analysis.activeWords,
-                    recentExchanges = snapshotRecent,
-                    updatedAtMs = System.currentTimeMillis()
-                ).also { storage.saveCheckpoint(it) }
-            }
-
-            withContext(Dispatchers.Main) {
-                vocabWords = outcome.updatedWords
-                unitProgressMap = outcome.updatedProgressMap
-                checkpoint = updatedCp
-
-                if (outcome.statusBanner.isNotBlank()) {
-                    masteryNotice = outcome.statusBanner
-                }
-
-                val refreshedPlan = BackgroundCurriculum.pickNextPlan(
-                    progressMap = outcome.updatedProgressMap,
-                    allWords = outcome.updatedWords,
-                    checkpoint = updatedCp
-                )
-
-                if (outcome.lessonJustUnlocked) {
-                    activePlan = refreshedPlan
-                    if (!isFinal && orbState != VoiceOrbState.IDLE && orbState != VoiceOrbState.CONNECTING) {
-                        sessionTranscript.clear()
-                        lastAnalyzedIndex = 0
-                        liveAgent.notifyLessonTransition(refreshedPlan, outcome.unitJustMastered)
-                    }
-                } else if (isFinal && orbState == VoiceOrbState.IDLE) {
-                    activePlan = refreshedPlan
-                } else {
-                    activePlan = activePlan.copy(
-                        progress = outcome.updatedProgressMap[snapshotUnit.id] ?: activePlan.progress
-                    )
                 }
             }
         }
@@ -478,6 +516,7 @@ fun DeutschLiveVoiceScreen(
         sessionSeconds = 0
         spokenTurns = 0
         lastAnalyzedIndex = 0
+        autoReconnectCount = 0
         sessionTranscript.clear()
         liveUserCaption = ""
         statusText = "Tap to start"
@@ -502,20 +541,23 @@ fun DeutschLiveVoiceScreen(
         }
     }
 
-    fun startLiveSession(modeToUse: MicMode = micMode) {
+    fun startLiveSession(modeToUse: MicMode = micMode, isReconnect: Boolean = false) {
         if (apiKey.isBlank()) {
             showKeySheet = true
             return
         }
-        errorBanner = ""
-        masteryNotice = ""
+        if (!isReconnect) {
+            errorBanner = ""
+            masteryNotice = ""
+            autoReconnectCount = 0
+            sessionSeconds = 0
+            spokenTurns = 0
+        }
         liveCaption = ""
         liveUserCaption = ""
         aiBuffer.clear()
         userBuffer.clear()
         sessionTranscript.clear()
-        sessionSeconds = 0
-        spokenTurns = 0
         lastAnalyzedIndex = 0
         isMuted = false
         aiRespondingFlag.set(true)
@@ -523,10 +565,10 @@ fun DeutschLiveVoiceScreen(
         lastUserActivityMs.set(0L)
         lastRealMicSpeechMs.set(0L)
         orbState = VoiceOrbState.CONNECTING
-        statusText = if (activePlan.checkpoint != null) {
-            "Resuming L${activePlan.lesson.stepNumber}/7 (${modeToUse.pillLabel})..."
-        } else {
-            "Connecting (${modeToUse.pillLabel})..."
+        statusText = when {
+            isReconnect -> "Reconnecting (${modeToUse.pillLabel})..."
+            activePlan.checkpoint != null -> "Resuming L${activePlan.lesson.stepNumber}/7 (${modeToUse.pillLabel})..."
+            else -> "Connecting (${modeToUse.pillLabel})..."
         }
 
         val plan = activePlan
@@ -557,7 +599,10 @@ fun DeutschLiveVoiceScreen(
                                 onAiSpeaking = { speaking ->
                                     if (orbState != VoiceOrbState.IDLE) {
                                         if (speaking) {
-                                            if (isTapMode) audioEngine.setManualCapturing(false)
+                                            if (isTapMode) {
+                                                audioEngine.setManualCapturing(false)
+                                                liveAgent.sendActivityEnd()
+                                            }
                                             orbState = VoiceOrbState.SPEAKING
                                             statusText = if (isTapMode) {
                                                 "Speaking · tap orb to interrupt"
@@ -638,6 +683,7 @@ fun DeutschLiveVoiceScreen(
                 override fun onTurnComplete() {
                     aiRespondingFlag.set(false)
                     scope.launch {
+                        autoReconnectCount = 0
                         val finishedText = aiBuffer.toString().trim()
                         if (finishedText.isNotEmpty()) {
                             sessionTranscript.add(TranscriptLine(false, finishedText))
@@ -650,7 +696,6 @@ fun DeutschLiveVoiceScreen(
                             statusText = "Tap orb to speak"
                         }
 
-                        // Grade every 2 spoken turns so HLR & mastery gates update continuously
                         if (spokenTurns > 0 && spokenTurns % 2 == 0) {
                             runBackgroundAnalysis(isFinal = false)
                         }
@@ -685,14 +730,47 @@ fun DeutschLiveVoiceScreen(
 
                 override fun onError(message: String) {
                     scope.launch {
-                        errorBanner = message
-                        endLiveSession(saveInBackground = true)
+                        if (orbState != VoiceOrbState.IDLE && autoReconnectCount < 2 && spokenTurns > 0) {
+                            autoReconnectCount++
+                            flushBuffers()
+                            saveImmediateRawCheckpoint()
+                            audioEngine.stop()
+                            statusText = "Reconnecting..."
+                            delay(700)
+                            activePlan = BackgroundCurriculum.pickNextPlan(
+                                progressMap = unitProgressMap,
+                                allWords = vocabWords,
+                                checkpoint = checkpoint
+                            )
+                            startLiveSession(modeToUse, isReconnect = true)
+                        } else {
+                            errorBanner = message
+                            endLiveSession(saveInBackground = true)
+                        }
                     }
                 }
 
-                override fun onClosed() {
+                override fun onClosed(code: Int, reason: String) {
                     scope.launch {
-                        if (orbState != VoiceOrbState.IDLE) {
+                        if (orbState == VoiceOrbState.IDLE) return@launch
+                        if (code != 1000 && autoReconnectCount < 2) {
+                            autoReconnectCount++
+                            flushBuffers()
+                            saveImmediateRawCheckpoint()
+                            audioEngine.stop()
+                            statusText = "Reconnecting ($code)..."
+                            delay(700)
+                            activePlan = BackgroundCurriculum.pickNextPlan(
+                                progressMap = unitProgressMap,
+                                allWords = vocabWords,
+                                checkpoint = checkpoint
+                            )
+                            startLiveSession(modeToUse, isReconnect = true)
+                        } else {
+                            if (code != 1000) {
+                                val detail = reason.takeIf { it.isNotBlank() }?.let { ": $it" } ?: ""
+                                errorBanner = "Voice session ended ($code$detail). Tap orb to resume."
+                            }
                             endLiveSession(saveInBackground = true)
                         }
                     }
@@ -720,7 +798,7 @@ fun DeutschLiveVoiceScreen(
                     allWords = vocabWords,
                     checkpoint = checkpoint
                 )
-                startLiveSession(nextMode)
+                startLiveSession(nextMode, isReconnect = true)
             }
         }
     }
@@ -785,7 +863,7 @@ fun DeutschLiveVoiceScreen(
                     statusText = "Thinking..."
                     aiRespondingFlag.set(true)
                     scope.launch {
-                        delay(80)
+                        delay(100)
                         liveAgent.sendActivityEnd()
                     }
                 }
@@ -831,6 +909,7 @@ fun DeutschLiveVoiceScreen(
     }
 
     val liveProgress = unitProgressMap[activePlan.unit.id] ?: activePlan.progress
+    val masteredUnitsCount = BackgroundCurriculum.units.count { unitProgressMap[it.id]?.isUnitMastered == true }
 
     Box(
         modifier = Modifier
@@ -929,7 +1008,7 @@ fun DeutschLiveVoiceScreen(
                     if (activePlan.checkpoint != null) {
                         "Resume U${activePlan.unit.number}: ${activePlan.lesson.shortTitle} ($turnsShown/${activePlan.lesson.targetTurns})"
                     } else {
-                        "${activePlan.unit.title} · ${activePlan.lesson.shortTitle} ($turnsShown/${activePlan.lesson.targetTurns}) · $knownCount known"
+                        "${activePlan.unit.title} · ${activePlan.lesson.shortTitle} · $masteredUnitsCount/60 units · $knownCount known"
                     }
                 } else {
                     val mins = sessionSeconds / 60
@@ -1130,13 +1209,13 @@ fun DeutschLiveVoiceScreen(
             val completedLessonsTotal = BackgroundCurriculum.units.sumOf { u ->
                 unitProgressMap[u.id]?.completedLessons ?: 0
             }
-            val masteredUnits = BackgroundCurriculum.units.count { u ->
-                unitProgressMap[u.id]?.isUnitMastered == true
-            }
+            val knowledgePct = ((completedLessonsTotal * 100.0) / totalLessonsInCourse.toDouble()).toInt().coerceIn(0, 100)
             val knownCount = vocabWords.count { it.isKnown }
             val dueCount = vocabWords.count { it.isDue() }
             val learningCount = vocabWords.count { it.isLearning }
             val curProg = unitProgressMap[activePlan.unit.id] ?: UnitProgress(activePlan.unit.id)
+            val knownLookup = remember(vocabWords) { BackgroundCurriculum.buildKnownLookupSet(vocabWords) }
+            val (unitKnownKw, unitTotalKw) = BackgroundCurriculum.keywordCoverage(activePlan.unit, knownLookup)
 
             GlassOverlaySheet(onDismiss = { showProgressSheet = false }) {
                 Column(
@@ -1154,7 +1233,7 @@ fun DeutschLiveVoiceScreen(
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "${activePlan.unit.section.title} (${activePlan.unit.section.cefrLabel})",
+                        "${activePlan.unit.section.title} (${activePlan.unit.section.cefrLabel}) · Knowledge $knowledgePct%",
                         color = CoolCyan,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -1170,6 +1249,13 @@ fun DeutschLiveVoiceScreen(
                         color = TextMuted,
                         fontSize = 11.sp
                     )
+                    if (unitTotalKw > 0) {
+                        Text(
+                            "Unit vocab known: $unitKnownKw/$unitTotalKw",
+                            color = Color(0xFF86EFAC),
+                            fontSize = 11.sp
+                        )
+                    }
                     if (curProg.needsRetryReason.isNotBlank()) {
                         Spacer(Modifier.height(4.dp))
                         Text(curProg.needsRetryReason, color = WarmAmber, fontSize = 11.sp)
@@ -1244,10 +1330,18 @@ fun DeutschLiveVoiceScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "$masteredUnits/60 units · $completedLessonsTotal/$totalLessonsInCourse lessons · ${totalSpeakingSec / 60} min",
+                        "$masteredUnitsCount/60 units · $completedLessonsTotal/$totalLessonsInCourse lessons · ${totalSpeakingSec / 60} min",
                         color = TextMuted,
                         fontSize = 11.sp
                     )
+
+                    val sectionBreakdown = CourseSection.entries.joinToString(" · ") { sec ->
+                        val secUnits = BackgroundCurriculum.units.filter { it.section == sec }
+                        val done = secUnits.count { unitProgressMap[it.id]?.isUnitMastered == true }
+                        "S${sec.number}: $done/${secUnits.size}"
+                    }
+                    Text(sectionBreakdown, color = CoolCyan, fontSize = 10.sp)
+
                     Text(
                         "$learningCount learning · $dueCount due · $knownCount known",
                         color = TextMuted,
@@ -1308,11 +1402,24 @@ fun DeutschLiveVoiceScreen(
                             active = true,
                             onClick = {
                                 if (importDraft.isNotBlank()) {
-                                    val (updated, addedCount) = storage.importKnownWords(importDraft)
-                                    vocabWords = updated
+                                    val (syncResult, addedCount) = storage.importKnownWords(importDraft)
+                                    vocabWords = syncResult.updatedWords
+                                    unitProgressMap = syncResult.updatedProgressMap
+                                    checkpoint = storage.loadCheckpoint()
+                                    val refreshed = BackgroundCurriculum.pickNextPlan(
+                                        progressMap = syncResult.updatedProgressMap,
+                                        allWords = syncResult.updatedWords,
+                                        checkpoint = checkpoint
+                                    )
+                                    if (orbState == VoiceOrbState.IDLE) {
+                                        activePlan = refreshed
+                                    }
                                     importDraft = ""
                                     showImportBox = false
-                                    importNotice = "Saved $addedCount words. Total known: ${updated.count { it.isKnown }}"
+                                    val creditNote = if (syncResult.newlyCreditedUnits > 0 || syncResult.newlyCreditedLessons > 0) {
+                                        " · Credited ${syncResult.newlyCreditedUnits} units (${syncResult.newlyCreditedLessons} lessons) -> Now at U${refreshed.unit.number} L${refreshed.lesson.stepNumber}/7"
+                                    } else ""
+                                    importNotice = "Saved $addedCount words$creditNote"
                                 }
                             }
                         )
@@ -1368,7 +1475,9 @@ fun DeutschLiveVoiceScreen(
                                             .weight(1f)
                                             .clickable {
                                                 if (!w.isKnown) {
-                                                    vocabWords = storage.markWordKnown(w.german)
+                                                    val sync = storage.markWordKnown(w.german)
+                                                    vocabWords = sync.updatedWords
+                                                    unitProgressMap = sync.updatedProgressMap
                                                 }
                                             }
                                             .padding(vertical = 2.dp)
@@ -1484,6 +1593,7 @@ private fun FluidVoiceOrb(
         animationSpec = spring(dampingRatio = 0.55f, stiffness = 240f),
         label = "springEnergy"
     )
+    val safeEnergy = smoothEnergy.coerceIn(0f, 1.35f)
 
     val primaryTint = when (state) {
         VoiceOrbState.SPEAKING -> Color(0xFFE0F2FE)
@@ -1518,7 +1628,7 @@ private fun FluidVoiceOrb(
         for (i in 0..steps) {
             val angle = (2.0 * PI * i / steps).toFloat()
             val wobble = amp1 * sin(f1 * angle + p1) + amp2 * cos(f2 * angle + p2)
-            val r = baseRadius + wobble
+            val r = (baseRadius + wobble).coerceAtLeast(1f)
             val x = cx + r * cos(angle)
             val y = cy + r * sin(angle)
             if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
@@ -1541,26 +1651,27 @@ private fun FluidVoiceOrb(
             val cx = size.width / 2f
             val cy = size.height / 2f
             val coreR = size.minDimension * 0.285f
+            val glowAlpha = (0.24f + safeEnergy * 0.18f).coerceIn(0f, 1f)
 
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        primaryTint.copy(alpha = 0.24f + smoothEnergy * 0.18f),
+                        primaryTint.copy(alpha = glowAlpha),
                         secondaryTint.copy(alpha = 0.10f),
                         Color.Transparent
                     ),
                     center = Offset(cx, cy),
-                    radius = coreR * (1.75f + smoothEnergy * 0.35f)
+                    radius = coreR * (1.75f + safeEnergy * 0.35f)
                 ),
-                radius = coreR * (1.75f + smoothEnergy * 0.35f),
+                radius = coreR * (1.75f + safeEnergy * 0.35f),
                 center = Offset(cx, cy)
             )
 
             if (state == VoiceOrbState.SPEAKING || state == VoiceOrbState.LISTENING ||
                 state == VoiceOrbState.CONNECTING || state == VoiceOrbState.THINKING
             ) {
-                val pulseR = coreR * (1.05f + rippleCycle * (0.62f + smoothEnergy * 0.2f))
-                val pulseAlpha = ((1f - rippleCycle) * (0.28f + smoothEnergy * 0.2f)).coerceIn(0f, 0.5f)
+                val pulseR = coreR * (1.05f + rippleCycle * (0.62f + safeEnergy * 0.2f))
+                val pulseAlpha = ((1f - rippleCycle) * (0.28f + safeEnergy * 0.2f)).coerceIn(0f, 0.5f)
                 drawCircle(
                     color = primaryTint.copy(alpha = pulseAlpha),
                     radius = pulseR,
@@ -1572,9 +1683,9 @@ private fun FluidVoiceOrb(
             val wave1 = buildLiquidBlobPath(
                 cx = cx,
                 cy = cy,
-                baseRadius = coreR * (1.13f + smoothEnergy * 0.18f),
-                amp1 = (4f + smoothEnergy * 18f).dp.toPx(),
-                amp2 = (3f + smoothEnergy * 11f).dp.toPx(),
+                baseRadius = coreR * (1.13f + safeEnergy * 0.18f),
+                amp1 = (4f + safeEnergy * 18f).dp.toPx(),
+                amp2 = (3f + safeEnergy * 11f).dp.toPx(),
                 f1 = 3,
                 f2 = 5,
                 p1 = phase1,
@@ -1600,9 +1711,9 @@ private fun FluidVoiceOrb(
             val wave2 = buildLiquidBlobPath(
                 cx = cx,
                 cy = cy,
-                baseRadius = coreR * (1.07f + smoothEnergy * 0.13f),
-                amp1 = (3f + smoothEnergy * 14f).dp.toPx(),
-                amp2 = (2.5f + smoothEnergy * 9f).dp.toPx(),
+                baseRadius = coreR * (1.07f + safeEnergy * 0.13f),
+                amp1 = (3f + safeEnergy * 14f).dp.toPx(),
+                amp2 = (2.5f + safeEnergy * 9f).dp.toPx(),
                 f1 = 4,
                 f2 = 2,
                 p1 = phase2 * 1.3f,
@@ -1619,7 +1730,7 @@ private fun FluidVoiceOrb(
             )
         }
 
-        val sphereScale = 1f + smoothEnergy * 0.07f
+        val sphereScale = 1f + safeEnergy * 0.07f
         Box(
             modifier = Modifier
                 .size(152.dp)
