@@ -1016,7 +1016,7 @@ fun DeutschLiveVoiceScreen(
                     val acc = if (liveProgress.recentTurnResults.isNotEmpty()) {
                         " · ${liveProgress.rollingAccuracyPercent()}%"
                     } else ""
-                    "${activePlan.unit.title} · L${activePlan.lesson.stepNumber}/7 ($turnsShown/${activePlan.lesson.targetTurns}$acc) · %02d:%02d".format(mins, secs)
+                    "${activePlan.unit.title} · L${activePlan.lesson.stepNumber}/7 ($turnsShown/${activePlan.lesson.targetTurns}$acc) · ${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}"
                 }
                 Text(
                     subLabel,
